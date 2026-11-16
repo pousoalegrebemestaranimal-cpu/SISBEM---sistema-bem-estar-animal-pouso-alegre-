@@ -8,6 +8,7 @@ import {
   syncTutorToSupabase,
   deleteTutorFromSupabase,
   syncSurgeryToSupabase,
+  syncSurgeryToSupabaseDetailed,
   deleteSurgeryFromSupabase,
   syncRecordToSupabase,
   deleteRecordFromSupabase,
@@ -1964,6 +1965,7 @@ export const db = {
       usuarioCriadorId: cirurgiaData.usuarioCriadorId || userId
     };
 
+    const prevCirurgias = [...cirurgias];
     const idx = cirurgias.findIndex(c => c.id === id);
     if (idx >= 0) {
       cirurgias[idx] = newCirurgia;
@@ -1971,7 +1973,7 @@ export const db = {
       cirurgias.push(newCirurgia);
     }
 
-    localStorage.setItem(KEYS.CIRURGIAS, JSON.stringify(cirurgias));
+    safeSetItem(KEYS.CIRURGIAS, JSON.stringify(cirurgias));
     syncSurgeryToSupabase(newCirurgia).catch(err => console.warn('Supabase syncSurgery:', err));
 
     // Se foi marcada como REALIZADA diretamente, atualiza o animal para castrado = true
@@ -1980,6 +1982,82 @@ export const db = {
         id: newCirurgia.animalId,
         castrado: true
       }, null, userId);
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sisbem-surgeries-changed', { detail: { cirurgia: newCirurgia } }));
+      window.dispatchEvent(new CustomEvent('sisbem-animals-changed', { detail: { animalId: newCirurgia.animalId } }));
+    }
+
+    return newCirurgia;
+  },
+
+  saveCirurgiaAsync: async (cirurgiaData: Partial<AgendamentoCirurgia>, userId: string): Promise<AgendamentoCirurgia> => {
+    const cirurgias = db.getCirurgias();
+    const prevCirurgias = [...cirurgias];
+    const id = cirurgiaData.id || crypto.randomUUID();
+
+    if (!cirurgiaData.animalId) {
+      throw new Error("Animal é obrigatório para o agendamento cirúrgico.");
+    }
+    if (!cirurgiaData.dataAgendada) {
+      throw new Error("Data de agendamento é obrigatória.");
+    }
+
+    const animal = db.getAnimals().find(a => a.id === cirurgiaData.animalId);
+    let defaultTipo = 'Castração';
+    if (animal) {
+      if (animal.sexo === Sexo.MACHO) {
+        defaultTipo = animal.especie === Especie.GATO ? 'Castração Felina (Orquiectomia)' : 'Castração Canina (Orquiectomia)';
+      } else {
+        defaultTipo = animal.especie === Especie.GATO ? 'Castração Felina (OSH)' : 'Castração Canina (OSH)';
+      }
+    }
+
+    const newCirurgia: AgendamentoCirurgia = {
+      id,
+      animalId: cirurgiaData.animalId,
+      dataAgendada: cirurgiaData.dataAgendada,
+      horario: cirurgiaData.horario || '08:00',
+      turno: cirurgiaData.turno || 'MANHA',
+      tipoCirurgia: cirurgiaData.tipoCirurgia || defaultTipo,
+      status: cirurgiaData.status || CirurgiaStatus.AGENDADA,
+      prioridade: cirurgiaData.prioridade || CirurgiaPrioridade.NORMAL,
+      veterinarioResponsavelId: cirurgiaData.veterinarioResponsavelId,
+      veterinarioResponsavelNome: cirurgiaData.veterinarioResponsavelNome,
+      observacoesPreOperatorias: cirurgiaData.observacoesPreOperatorias || 'Jejum alimentar de 8h e hídrico de 2h.',
+      observacoesPosOperatorias: cirurgiaData.observacoesPosOperatorias,
+      dataRealizacao: cirurgiaData.dataRealizacao,
+      realizadaPorId: cirurgiaData.realizadaPorId,
+      realizadaPorNome: cirurgiaData.realizadaPorNome,
+      motivoCancelamento: cirurgiaData.motivoCancelamento,
+      dataCadastro: cirurgiaData.dataCadastro || new Date().toISOString(),
+      usuarioCriadorId: cirurgiaData.usuarioCriadorId || userId
+    };
+
+    const syncRes = await syncSurgeryToSupabaseDetailed(newCirurgia);
+    if (!syncRes.success) {
+      throw new Error(syncRes.error || 'Falha ao gravar o agendamento cirúrgico no banco oficial.');
+    }
+
+    const idx = prevCirurgias.findIndex(c => c.id === id);
+    if (idx >= 0) {
+      prevCirurgias[idx] = newCirurgia;
+    } else {
+      prevCirurgias.push(newCirurgia);
+    }
+    safeSetItem(KEYS.CIRURGIAS, JSON.stringify(prevCirurgias));
+
+    if (newCirurgia.status === CirurgiaStatus.REALIZADA) {
+      db.saveAnimal({
+        id: newCirurgia.animalId,
+        castrado: true
+      }, null, userId);
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sisbem-surgeries-changed', { detail: { cirurgia: newCirurgia } }));
+      window.dispatchEvent(new CustomEvent('sisbem-animals-changed', { detail: { animalId: newCirurgia.animalId } }));
     }
 
     return newCirurgia;
@@ -2028,6 +2106,11 @@ export const db = {
     cirurgias[idx] = updatedCirurgia;
     localStorage.setItem(KEYS.CIRURGIAS, JSON.stringify(cirurgias));
     syncSurgeryToSupabase(updatedCirurgia).catch(err => console.warn('Supabase syncSurgery:', err));
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sisbem-surgeries-changed', { detail: { cirurgia: updatedCirurgia } }));
+      window.dispatchEvent(new CustomEvent('sisbem-animals-changed', { detail: { animalId: updatedCirurgia.animalId } }));
+    }
 
     // Atualiza status do animal para castrado: true se a cirurgia for castração
     const isCastracao = (cirurgia.tipoCirurgia || '').toLowerCase().includes('castra');
@@ -2079,6 +2162,12 @@ export const db = {
 
     localStorage.setItem(KEYS.CIRURGIAS, JSON.stringify(cirurgias));
     syncSurgeryToSupabase(cirurgias[idx]).catch(err => console.warn('Supabase syncSurgery:', err));
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sisbem-surgeries-changed', { detail: { cirurgia: cirurgias[idx] } }));
+      window.dispatchEvent(new CustomEvent('sisbem-animals-changed', { detail: { animalId: cirurgias[idx].animalId } }));
+    }
+
     return cirurgias[idx];
   },
 
@@ -2086,6 +2175,11 @@ export const db = {
     const cirurgias = db.getCirurgias().filter(c => c.id !== id);
     localStorage.setItem(KEYS.CIRURGIAS, JSON.stringify(cirurgias));
     deleteSurgeryFromSupabase(id).catch(err => console.warn('Supabase deleteSurgery:', err));
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sisbem-surgeries-changed', { detail: { deletedId: id } }));
+      window.dispatchEvent(new CustomEvent('sisbem-animals-changed'));
+    }
   },
 
   deleteTutor: (id: string) => {

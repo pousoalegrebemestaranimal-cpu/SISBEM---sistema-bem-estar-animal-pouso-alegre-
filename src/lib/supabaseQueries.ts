@@ -1,6 +1,6 @@
 import { supabase } from './supabase';
-import { AnimalJoined, Solicitante, Tutor, AnimalCondicao, KennelOccupation, Kennel, ClinicalRecord, ClinicalRecordAddendum, Prescription, Referral, ExamFile, AnimalOriginDocument } from '../../types';
-import { mapSupabaseToAnimal, mapSupabaseToTutor, mapSupabaseToSolicitante, mapSupabaseToRecord } from './supabaseSync';
+import { AnimalJoined, Solicitante, Tutor, AnimalCondicao, KennelOccupation, Kennel, ClinicalRecord, ClinicalRecordAddendum, Prescription, Referral, ExamFile, AnimalOriginDocument, AgendamentoCirurgia, CirurgiaJoined, CirurgiaStatus } from '../../types';
+import { mapSupabaseToAnimal, mapSupabaseToTutor, mapSupabaseToSolicitante, mapSupabaseToRecord, mapSupabaseToSurgery } from './supabaseSync';
 import { safeSetLocalAnimals, safeSetLocalTutores } from './safeStorage';
 import { db } from '../../services/db';
 
@@ -918,11 +918,8 @@ export async function fetchAnimalById(id: string): Promise<AnimalJoined | null> 
           solMap.set(solicitanteData.id, solicitanteData);
           localStorage.setItem('sisbem_solicitantes', JSON.stringify(Array.from(solMap.values())));
         }
-        const localAnimals = db.getAnimals();
-        const animMap = new Map<string, any>();
-        localAnimals.forEach(a => animMap.set(a.id, a));
-        animMap.set(animal.id, animal);
-        safeSetLocalAnimals(Array.from(animMap.values()));
+        const localAnimals = db.getAnimals().filter(a => a.id !== animal.id);
+        safeSetLocalAnimals([animal, ...localAnimals]);
       } catch (e) {}
     }
 
@@ -944,9 +941,39 @@ export async function fetchAnimalById(id: string): Promise<AnimalJoined | null> 
       } catch (e) {}
     }
 
-    const animalCirurgias = cirurgias.filter(c => c.animalId === animal.id);
+    // 4. Busca cirurgias deste animal diretamente no Supabase (fonte oficial) e mescla com cache local
+    const cirurgiasMap = new Map<string, AgendamentoCirurgia>();
+    cirurgias.filter(c => c.animalId === animal.id).forEach(c => cirurgiasMap.set(c.id, c));
+    try {
+      const { data: remSurgs } = await supabase
+        .from('surgeries')
+        .select('id, animal_id, data_agendada, horario, turno, tipo_cirurgia, status, prioridade, veterinario_responsavel_id, veterinario_responsavel_nome, observacoes_pre_operatorias, observacoes_pos_operatorias, receitas_pos_operatorias, data_realizacao, realizada_por_id, realizada_por_nome, motivo_cancelamento, data_cadastro, usuario_criador_id')
+        .eq('animal_id', animal.id);
 
-    // 4. Resolve a baia da ocupação ativa (prioriza o join do Supabase, fallback para db.getKennels())
+      if (remSurgs && remSurgs.length > 0) {
+        remSurgs.forEach((r: any) => cirurgiasMap.set(r.id, mapSupabaseToSurgery(r)));
+        if (typeof window !== 'undefined') {
+          try {
+            const allLocalCir: AgendamentoCirurgia[] = JSON.parse(localStorage.getItem('sisbem_cirurgias') || '[]');
+            const fullMap = new Map<string, AgendamentoCirurgia>();
+            allLocalCir.forEach(c => fullMap.set(c.id, c));
+            remSurgs.forEach((r: any) => fullMap.set(r.id, mapSupabaseToSurgery(r)));
+            localStorage.setItem('sisbem_cirurgias', JSON.stringify(Array.from(fullMap.values())));
+          } catch (_) {}
+        }
+      }
+    } catch (surgErr) {
+      console.warn('Aviso ao consultar cirurgias do animal no Supabase:', surgErr);
+    }
+
+    const animalCirurgias = Array.from(cirurgiasMap.values()).sort(
+      (a, b) => new Date(b.dataAgendada).getTime() - new Date(a.dataAgendada).getTime()
+    );
+    const activeCirurgia = animalCirurgias.find(
+      c => c.status === CirurgiaStatus.AGENDADA || c.status === CirurgiaStatus.EM_PREPARO
+    );
+
+    // 5. Resolve a baia da ocupação ativa (prioriza o join do Supabase, fallback para db.getKennels())
     const resolvedKennel = activeOcc?.kennel || (activeOcc ? kennels.find(k => k.id === activeOcc.kennelId) : undefined);
 
     return {
@@ -957,7 +984,8 @@ export async function fetchAnimalById(id: string): Promise<AnimalJoined | null> 
       historico: animalRecords,
       statusLogs: logs.filter(l => l.animalId === animal.id),
       currentOccupation: activeOcc ? { ...activeOcc, kennel: resolvedKennel } : undefined,
-      cirurgias: animalCirurgias
+      cirurgias: animalCirurgias,
+      agendamentoCastracaoAtivo: activeCirurgia
     };
   } catch (err) {
     console.warn('Erro ao buscar animal por id no Supabase:', err);
@@ -1451,3 +1479,76 @@ export async function deleteAnimalOriginDocument(animalId: string): Promise<bool
     return false;
   }
 }
+
+/**
+ * Busca a programação cirúrgica diretamente do Supabase com os dados leves do paciente vinculado
+ * (incluindo animais que não estão nos 40 registros mais recentes do localStorage).
+ */
+export async function fetchSurgeriesJoinedFromSupabase(): Promise<CirurgiaJoined[] | null> {
+  try {
+    const { data: rows, error } = await supabase
+      .from('surgeries')
+      .select(`
+        id, animal_id, data_agendada, horario, turno, tipo_cirurgia, status, prioridade, veterinario_responsavel_id, veterinario_responsavel_nome, observacoes_pre_operatorias, observacoes_pos_operatorias, receitas_pos_operatorias, data_realizacao, realizada_por_id, realizada_por_nome, motivo_cancelamento, data_cadastro, usuario_criador_id,
+        animals (
+          id, nome, peso, idade, cor_pelagem, especie, raca, porte, sexo, castrado, microchipado, numero_microchip, tem_tutor, local_resgate, data_resgate, condicao, tutor_id, solicitante_id, usuario_responsavel_id,
+          tutores (id, nome_completo, cpf, telefone, endereco, tem_cad_unico, data_cadastro),
+          solicitantes (id, nome_completo, cpf, telefone, tipo, codigo_ong, responsavel, endereco, email)
+        )
+      `)
+      .order('data_agendada', { ascending: true });
+
+    if (error || !rows) return null;
+
+    const users = typeof window !== 'undefined' ? db.getUsers() : [];
+    const localAnimals = typeof window !== 'undefined' ? db.getAnimalsJoined() : [];
+    const localCirurgias: AgendamentoCirurgia[] = [];
+
+    const joined: CirurgiaJoined[] = rows.map((row: any) => {
+      const base = mapSupabaseToSurgery(row);
+      localCirurgias.push(base);
+
+      let animalJoined: AnimalJoined | undefined = localAnimals.find(a => a.id === base.animalId);
+      if (row.animals) {
+        const mappedAnimal = mapSupabaseToAnimal(row.animals);
+        const mappedTutor = row.animals.tutores ? mapSupabaseToTutor(row.animals.tutores) : animalJoined?.tutor;
+        const mappedSolicitante = row.animals.solicitantes ? mapSupabaseToSolicitante(row.animals.solicitantes) : animalJoined?.solicitante;
+        animalJoined = {
+          ...(animalJoined || {}),
+          ...mappedAnimal,
+          foto: animalJoined?.foto || '',
+          tutor: mappedTutor,
+          solicitante: mappedSolicitante,
+          historico: animalJoined?.historico || [],
+          statusLogs: animalJoined?.statusLogs || [],
+        } as AnimalJoined;
+      }
+
+      const vet = base.veterinarioResponsavelId ? users.find(u => u.id === base.veterinarioResponsavelId) : undefined;
+      const criador = users.find(u => u.id === base.usuarioCriadorId);
+
+      return {
+        ...base,
+        animal: animalJoined,
+        veterinarioResponsavel: vet,
+        usuarioCriador: criador
+      };
+    });
+
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('sisbem_cirurgias', JSON.stringify(localCirurgias));
+      } catch (_) {}
+    }
+
+    return joined.sort((a, b) => {
+      const dateDiff = new Date(a.dataAgendada).getTime() - new Date(b.dataAgendada).getTime();
+      if (dateDiff !== 0) return dateDiff;
+      return (a.horario || '').localeCompare(b.horario || '');
+    });
+  } catch (err) {
+    console.warn('Erro ao buscar cirurgias no Supabase:', err);
+    return null;
+  }
+}
+

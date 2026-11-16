@@ -818,19 +818,25 @@ export async function deleteTutorFromSupabase(id: string) {
   }
 }
 
-export async function syncSurgeryToSupabase(surgery: AgendamentoCirurgia) {
+export async function syncSurgeryToSupabaseDetailed(surgery: AgendamentoCirurgia): Promise<{ success: boolean; error?: string }> {
   try {
-    // Primeiro garante que o animal existe no Supabase
     const payload = mapSurgeryToSupabase(surgery);
     const { error } = await supabase.from('surgeries').upsert([payload]);
     if (error) {
       console.warn('Supabase syncSurgery error:', error.message);
-      return false;
+      return { success: false, error: error.message };
     }
-    return true;
-  } catch (err) {
-    return false;
+    return { success: true };
+  } catch (err: any) {
+    const msg = err?.message || 'Erro de rede ao gravar cirurgia';
+    console.warn('Supabase syncSurgery exception:', msg);
+    return { success: false, error: msg };
   }
+}
+
+export async function syncSurgeryToSupabase(surgery: AgendamentoCirurgia) {
+  const res = await syncSurgeryToSupabaseDetailed(surgery);
+  return res.success;
 }
 
 export async function deleteSurgeryFromSupabase(id: string) {
@@ -2277,9 +2283,27 @@ export function initRealtimeSync(onUpdate?: (table: string, payload: any) => voi
         { event: '*', schema: 'public', table: 'surgeries' },
         (payload: any) => {
           try {
+            const list: AgendamentoCirurgia[] = JSON.parse(localStorage.getItem('sisbem_cirurgias') || '[]');
+            if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+              const mapped = mapSupabaseToSurgery(payload.new);
+              const idx = list.findIndex(c => c.id === mapped.id);
+              if (idx > -1) {
+                list[idx] = mapped;
+              } else {
+                list.push(mapped);
+              }
+              localStorage.setItem('sisbem_cirurgias', JSON.stringify(list));
+            } else if (payload.eventType === 'DELETE') {
+              const deletedId = payload.old?.id;
+              if (deletedId) {
+                localStorage.setItem('sisbem_cirurgias', JSON.stringify(list.filter(c => c.id !== deletedId)));
+              }
+            }
+
             window.dispatchEvent(new CustomEvent('sisbem-surgeries-changed', {
               detail: { type: payload.eventType, data: payload }
             }));
+            window.dispatchEvent(new CustomEvent('sisbem-animals-changed'));
             if (onUpdate) onUpdate('surgeries', payload);
           } catch (e) {
             console.warn('Erro ao processar realtime de cirurgias:', e);

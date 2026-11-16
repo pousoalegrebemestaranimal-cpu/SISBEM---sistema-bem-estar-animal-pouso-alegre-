@@ -12,6 +12,8 @@ const { Link, useSearchParams } = ReactRouterDOM as any;
 import { format, isToday, isTomorrow, isPast, parseISO, startOfDay, addDays } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { generatePrintHTML } from '../utils/printPrescription';
+import { printSurgicalScheduleSafely } from '../utils/printSurgicalSchedule';
+import { fetchAnimalById, fetchSurgeriesJoinedFromSupabase } from '../src/lib/supabaseQueries';
 
 const SurgicalWaitlist: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -19,7 +21,7 @@ const SurgicalWaitlist: React.FC = () => {
   const preSelectedAnimalId = searchParams.get('animalId');
 
   const user = db.getCurrentUser();
-  const isVetOrAdmin = user?.role === 'VETERINARIO' || user?.role === 'ADMIN';
+  const isVetOrAdmin = ['VETERINARIO', 'ADMIN', 'SUPER_ADMIN'].includes((user?.role || '').toUpperCase());
 
   const [activeTab, setActiveTab] = useState<'fila' | 'calendario' | 'pendentes'>(
     initialTab === 'pendentes' ? 'pendentes' : initialTab === 'calendario' ? 'calendario' : 'fila'
@@ -29,10 +31,15 @@ const SurgicalWaitlist: React.FC = () => {
   const [animals, setAnimals] = useState<AnimalJoined[]>([]);
   const [users, setUsers] = useState<User[]>([]);
 
-  // Filtros
+  // Navegação Temporal Primária da Fila (CIRURGIAS DE HOJE é selecionada por padrão)
+  const [modoNavegacao, setModoNavegacao] = useState<'HOJE' | 'PROXIMOS' | 'TODAS'>('HOJE');
+  const [proximosModoVisao, setProximosModoVisao] = useState<'DATA_ESPECIFICA' | 'TODAS_FUTURAS'>('DATA_ESPECIFICA');
+  const [dataSelecionadaProximos, setDataSelecionadaProximos] = useState<string>(() => format(addDays(new Date(), 1), 'yyyy-MM-dd'));
+
+  // Filtros Secundários
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('TODOS');
-  const [dataFilter, setDataFilter] = useState<'TODOS' | 'HOJE' | 'SEMANA' | 'MES' | 'ATRASADAS'>('TODOS');
+  const [dataFilter, setDataFilter] = useState<'TODOS' | 'HOJE' | 'SEMANA' | 'MES' | 'ATRASADAS'>('HOJE');
   const [especieFilter, setEspecieFilter] = useState<string>('TODAS');
   const [origemFilter, setOrigemFilter] = useState<string>('TODAS');
 
@@ -72,30 +79,106 @@ const SurgicalWaitlist: React.FC = () => {
 
   // Form de Cancelamento
   const [motivoCancelamento, setMotivoCancelamento] = useState('');
+  const [isSavingAgendamento, setIsSavingAgendamento] = useState(false);
+  const [modalAnimalFallback, setModalAnimalFallback] = useState<AnimalJoined | null>(null);
+  const handledPreSelectRef = React.useRef<string | null>(null);
 
   const loadData = () => {
     setCirurgias(db.getCirurgiasJoined());
     setAnimals(db.getAnimalsJoined());
     setUsers(db.getUsers());
+
+    // Busca fonte oficial no Supabase para garantir animais fora do cache local de 40 itens
+    fetchSurgeriesJoinedFromSupabase()
+      .then(remoteSurgeries => {
+        if (remoteSurgeries) {
+          setCirurgias(remoteSurgeries);
+        }
+      })
+      .catch(err => console.warn('Aviso ao atualizar fila cirúrgica do Supabase:', err));
   };
 
   useEffect(() => {
     loadData();
   }, []);
 
-  // Se veio parâmetro animalId na URL, abre o modal de agendamento pré-selecionado
+  // Monitora eventos de alteração de cirurgias ou animais para atualização instantânea
   useEffect(() => {
-    if (preSelectedAnimalId && animals.length > 0) {
-      const found = animals.find(a => a.id === preSelectedAnimalId);
-      if (found) {
-        openNewAgendamentoModal(found);
-      }
+    const handleSync = () => {
+      loadData();
+    };
+    window.addEventListener('sisbem-surgeries-changed', handleSync);
+    window.addEventListener('sisbem-animals-changed', handleSync);
+    window.addEventListener('sisbem-reconcile', handleSync);
+    window.addEventListener('storage', handleSync);
+    return () => {
+      window.removeEventListener('sisbem-surgeries-changed', handleSync);
+      window.removeEventListener('sisbem-animals-changed', handleSync);
+      window.removeEventListener('sisbem-reconcile', handleSync);
+      window.removeEventListener('storage', handleSync);
+    };
+  }, []);
+
+  // Se veio parâmetro animalId na URL, abre o modal de agendamento pré-selecionado garantindo que o animal exista
+  useEffect(() => {
+    if (!preSelectedAnimalId) {
+      handledPreSelectRef.current = null;
+      return;
     }
-  }, [preSelectedAnimalId, animals]);
+    if (handledPreSelectRef.current === preSelectedAnimalId) return;
+
+    let isMounted = true;
+    const resolveAndOpen = async () => {
+      // 1. Procura primeiro na lista local atualizada
+      const currentAnimals = db.getAnimalsJoined();
+      let target = currentAnimals.find(a => a.id === preSelectedAnimalId) || animals.find(a => a.id === preSelectedAnimalId);
+
+      // 2. Se não estiver no cache local (ex: animais além dos 40 mais recentes), busca no Supabase oficial
+      if (!target) {
+        try {
+          const remoteAnimal = await fetchAnimalById(preSelectedAnimalId);
+          if (remoteAnimal && isMounted) {
+            target = remoteAnimal;
+          }
+        } catch (err) {
+          console.warn('Erro ao carregar animal pelo ID na fila cirúrgica:', err);
+        }
+      }
+
+      if (target && isMounted) {
+        handledPreSelectRef.current = preSelectedAnimalId;
+        setModalAnimalFallback(target);
+        setAnimals(prev => prev.some(a => a.id === target!.id) ? prev : [target!, ...prev]);
+        openNewAgendamentoModal(target);
+        // Remove parâmetro da URL de forma segura para não reabrir em loop
+        const updatedParams = new URLSearchParams(searchParams);
+        updatedParams.delete('animalId');
+        setSearchParams(updatedParams, { replace: true });
+      }
+    };
+
+    resolveAndOpen();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [preSelectedAnimalId]);
 
   const vets = useMemo(() => {
-    return users.filter(u => u.role === 'VETERINARIO' || u.role === 'ADMIN');
+    return users.filter(u => ['VETERINARIO', 'ADMIN', 'SUPER_ADMIN'].includes((u.role || '').toUpperCase()));
   }, [users]);
+
+  const modalAnimalsOptions = useMemo(() => {
+    const map = new Map<string, AnimalJoined>();
+    if (modalAnimalFallback) {
+      map.set(modalAnimalFallback.id, modalAnimalFallback);
+    }
+    if (editingCirurgia?.animal) {
+      map.set(editingCirurgia.animal.id, editingCirurgia.animal);
+    }
+    animals.forEach(a => map.set(a.id, a));
+    return Array.from(map.values());
+  }, [animals, modalAnimalFallback, editingCirurgia]);
 
   // Estatísticas do Topo
   const stats = useMemo(() => {
@@ -125,11 +208,53 @@ const SurgicalWaitlist: React.FC = () => {
     return { agendadasHoje, filaAtiva, realizadasMes, naoCastrados };
   }, [cirurgias, animals]);
 
+  const todayStr = format(new Date(), 'yyyy-MM-dd');
+  
+  const cirurgiasHoje = useMemo(() => {
+    return cirurgias.filter(c => c.dataAgendada === todayStr && c.status !== CirurgiaStatus.CANCELADA);
+  }, [cirurgias, todayStr]);
+
+  const cirurgiasFuturas = useMemo(() => {
+    return cirurgias.filter(c => c.dataAgendada > todayStr && c.status !== CirurgiaStatus.CANCELADA);
+  }, [cirurgias, todayStr]);
+
+  const cirurgiasAtivas = useMemo(() => {
+    return cirurgias.filter(c => c.status !== CirurgiaStatus.CANCELADA);
+  }, [cirurgias]);
+
   // Lista filtrada de cirurgias
   const filteredCirurgias = useMemo(() => {
     const today = startOfDay(new Date());
 
     return cirurgias.filter(c => {
+      // 1. Controle Primário de Navegação (CIRURGIAS DE HOJE é selecionada por padrão)
+      if (modoNavegacao === 'HOJE') {
+        if (c.dataAgendada !== todayStr) return false;
+      } else if (modoNavegacao === 'PROXIMOS') {
+        if (proximosModoVisao === 'DATA_ESPECIFICA') {
+          if (c.dataAgendada !== dataSelecionadaProximos) return false;
+        } else {
+          // Todas as futuras
+          if (c.dataAgendada <= todayStr) return false;
+        }
+      } else if (modoNavegacao === 'TODAS') {
+        if (dataFilter !== 'TODOS') {
+          const cDate = parseISO(c.dataAgendada);
+          if (dataFilter === 'HOJE') {
+            if (!isToday(cDate)) return false;
+          } else if (dataFilter === 'SEMANA') {
+            const diffDays = (cDate.getTime() - today.getTime()) / (1000 * 3600 * 24);
+            if (diffDays < 0 || diffDays > 7) return false;
+          } else if (dataFilter === 'MES') {
+            if (cDate.getMonth() !== today.getMonth() || cDate.getFullYear() !== today.getFullYear()) return false;
+          } else if (dataFilter === 'ATRASADAS') {
+            if (!isPast(cDate) || isToday(cDate) || c.status === CirurgiaStatus.REALIZADA || c.status === CirurgiaStatus.CANCELADA) {
+              return false;
+            }
+          }
+        }
+      }
+
       // Status
       if (statusFilter !== 'TODOS' && c.status !== statusFilter) return false;
 
@@ -139,23 +264,6 @@ const SurgicalWaitlist: React.FC = () => {
       // Origem
       if (origemFilter === 'TUTOR' && !c.animal?.temTutor) return false;
       if (origemFilter === 'RESGATE' && c.animal?.temTutor) return false;
-
-      // Data
-      if (dataFilter !== 'TODOS') {
-        const cDate = parseISO(c.dataAgendada);
-        if (dataFilter === 'HOJE') {
-          if (!isToday(cDate)) return false;
-        } else if (dataFilter === 'SEMANA') {
-          const diffDays = (cDate.getTime() - today.getTime()) / (1000 * 3600 * 24);
-          if (diffDays < 0 || diffDays > 7) return false;
-        } else if (dataFilter === 'MES') {
-          if (cDate.getMonth() !== today.getMonth() || cDate.getFullYear() !== today.getFullYear()) return false;
-        } else if (dataFilter === 'ATRASADAS') {
-          if (!isPast(cDate) || isToday(cDate) || c.status === CirurgiaStatus.REALIZADA || c.status === CirurgiaStatus.CANCELADA) {
-            return false;
-          }
-        }
-      }
 
       // Busca
       const search = searchTerm.toLowerCase().trim();
@@ -172,7 +280,39 @@ const SurgicalWaitlist: React.FC = () => {
       return nome.includes(search) || raca.includes(search) || tipo.includes(search) || 
              tutor.includes(search) || solicitante.includes(search) || microchip.includes(search) || vet.includes(search);
     });
-  }, [cirurgias, statusFilter, dataFilter, especieFilter, origemFilter, searchTerm]);
+  }, [cirurgias, modoNavegacao, proximosModoVisao, dataSelecionadaProximos, todayStr, statusFilter, dataFilter, especieFilter, origemFilter, searchTerm]);
+
+  const handlePrintSchedule = (overrideDate?: string) => {
+    let dateToPrint = todayStr;
+    let listToPrint: CirurgiaJoined[] = [];
+
+    if (overrideDate) {
+      dateToPrint = overrideDate;
+      listToPrint = cirurgias.filter(c => c.dataAgendada === overrideDate);
+    } else if (modoNavegacao === 'HOJE') {
+      dateToPrint = todayStr;
+      listToPrint = cirurgias.filter(c => c.dataAgendada === todayStr);
+    } else if (modoNavegacao === 'PROXIMOS') {
+      if (proximosModoVisao === 'DATA_ESPECIFICA') {
+        dateToPrint = dataSelecionadaProximos || todayStr;
+        listToPrint = cirurgias.filter(c => c.dataAgendada === dateToPrint);
+      } else {
+        dateToPrint = dataSelecionadaProximos || todayStr;
+        listToPrint = filteredCirurgias;
+      }
+    } else {
+      dateToPrint = todayStr;
+      listToPrint = filteredCirurgias;
+    }
+
+    const sortedList = [...listToPrint].sort((a, b) => {
+      const dateCompare = (a.dataAgendada || '').localeCompare(b.dataAgendada || '');
+      if (dateCompare !== 0) return dateCompare;
+      return (a.horario || '').localeCompare(b.horario || '');
+    });
+
+    printSurgicalScheduleSafely(dateToPrint, sortedList, users);
+  };
 
   // Animais não castrados que estão sem agendamento futuro ativo (apenas animais internos do Centro)
   const animaisPendentesSemAgendamento = useMemo(() => {
@@ -212,14 +352,25 @@ const SurgicalWaitlist: React.FC = () => {
   }, [cirurgias]);
 
   const openNewAgendamentoModal = (targetAnimal?: AnimalJoined) => {
-    const selectedAnim = targetAnimal || animals.find(a => !a.castrado) || animals[0];
+    const availableAnimals = animals.length > 0 ? animals : db.getAnimalsJoined();
+    const selectedAnim = targetAnimal || availableAnimals.find(a => !a.castrado) || availableAnimals[0];
+    const availableUsers = users.length > 0 ? users : db.getUsers();
+    const availableVets = availableUsers.filter(u => ['VETERINARIO', 'ADMIN', 'SUPER_ADMIN'].includes((u.role || '').toUpperCase()));
+
+    if (targetAnimal) {
+      setModalAnimalFallback(targetAnimal);
+      setAnimals(prev => prev.some(a => a.id === targetAnimal.id) ? prev : [targetAnimal, ...prev]);
+    } else {
+      setModalAnimalFallback(null);
+    }
+
     setEditingCirurgia(null);
     setFormAnimalId(selectedAnim?.id || '');
     setFormDataAgendada(format(addDays(new Date(), 1), 'yyyy-MM-dd'));
     setFormHorario('08:30');
     setFormTurno('MANHA');
     setFormPrioridade(CirurgiaPrioridade.NORMAL);
-    setFormVetId(vets[0]?.id || '');
+    setFormVetId((user?.role || '').toUpperCase() === 'VETERINARIO' ? user!.id : (availableVets[0]?.id || ''));
     setFormObsPre('Jejum alimentar rigoroso de 8 horas e hídrico de 2 horas. Manter em repouso.');
 
     if (selectedAnim) {
@@ -240,6 +391,9 @@ const SurgicalWaitlist: React.FC = () => {
   };
 
   const openEditModal = (c: CirurgiaJoined) => {
+    if (c.animal) {
+      setModalAnimalFallback(c.animal);
+    }
     setEditingCirurgia(c);
     setFormAnimalId(c.animalId);
     setFormDataAgendada(c.dataAgendada);
@@ -254,7 +408,7 @@ const SurgicalWaitlist: React.FC = () => {
 
   const handleAnimalSelectInModal = (animalId: string) => {
     setFormAnimalId(animalId);
-    const sel = animals.find(a => a.id === animalId);
+    const sel = modalAnimalsOptions.find(a => a.id === animalId) || animals.find(a => a.id === animalId);
     if (sel) {
       if (!sel.castrado) {
         if (sel.sexo === Sexo.MACHO) {
@@ -268,8 +422,10 @@ const SurgicalWaitlist: React.FC = () => {
     }
   };
 
-  const handleSaveAgendamento = (e: React.FormEvent) => {
+  const handleSaveAgendamento = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingAgendamento) return;
+
     if (!formAnimalId) {
       alert('Selecione um animal para o agendamento.');
       return;
@@ -279,7 +435,8 @@ const SurgicalWaitlist: React.FC = () => {
       return;
     }
 
-    const vetObj = users.find(u => u.id === formVetId);
+    const activeUsers = users.length > 0 ? users : db.getUsers();
+    const vetObj = activeUsers.find(u => u.id === formVetId);
 
     const payload: Partial<AgendamentoCirurgia> = {
       id: editingCirurgia?.id,
@@ -291,13 +448,32 @@ const SurgicalWaitlist: React.FC = () => {
       status: editingCirurgia?.status || CirurgiaStatus.AGENDADA,
       prioridade: formPrioridade,
       veterinarioResponsavelId: formVetId || undefined,
-      veterinarioResponsavelNome: vetObj ? vetObj.name : (vets[0]?.name || 'Dr. Roberto Santos'),
+      veterinarioResponsavelNome: vetObj ? vetObj.name : (vets[0]?.name || 'Corpo Clínico Municipal'),
       observacoesPreOperatorias: formObsPre
     };
 
-    db.saveCirurgia(payload, user?.id || '1');
-    setIsAgendamentoModalOpen(false);
-    loadData();
+    setIsSavingAgendamento(true);
+    try {
+      await db.saveCirurgiaAsync(payload, user?.id || '1');
+      setIsAgendamentoModalOpen(false);
+      setModalAnimalFallback(null);
+      loadData();
+
+      // Se a cirurgia foi agendada para uma data diferente de hoje, seleciona a data na navegação para exibição imediata
+      setActiveTab('fila');
+      if (formDataAgendada !== todayStr) {
+        setModoNavegacao('PROXIMOS');
+        setProximosModoVisao('DATA_ESPECIFICA');
+        setDataSelecionadaProximos(formDataAgendada);
+      } else {
+        setModoNavegacao('HOJE');
+      }
+    } catch (saveErr: any) {
+      console.error('Erro ao agendar cirurgia:', saveErr);
+      alert(`Ocorreu um erro ao gravar o agendamento cirúrgico no banco oficial: ${saveErr?.message || 'verifique sua conexão e tente novamente.'}`);
+    } finally {
+      setIsSavingAgendamento(false);
+    }
   };
 
   const handleOpenConcluirModal = (c: CirurgiaJoined) => {
@@ -732,39 +908,210 @@ const SurgicalWaitlist: React.FC = () => {
         </div>
 
         {activeTab === 'fila' && (
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-bold text-slate-400 uppercase text-[10px]">Data:</span>
-              {(['TODOS', 'HOJE', 'SEMANA', 'MES', 'ATRASADAS'] as const).map(d => (
+          <div className="space-y-3 pt-2 border-t border-slate-100 text-xs">
+            {/* OPÇÕES DE NAVEGAÇÃO SIMPLES — REQUISITO MANDATÓRIO */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 p-3 rounded-2xl border border-slate-200 shadow-2xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-black text-slate-400 uppercase text-[10px] tracking-wider mr-1">
+                  Programação:
+                </span>
+
                 <button
-                  key={d}
-                  onClick={() => setDataFilter(d)}
-                  className={`px-3 py-1 rounded-lg font-bold transition-all ${
-                    dataFilter === d 
-                      ? 'bg-teal-600 text-white shadow-sm' 
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  type="button"
+                  onClick={() => {
+                    setModoNavegacao('HOJE');
+                    setDataFilter('HOJE');
+                  }}
+                  className={`flex items-center gap-2 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-wide transition-all shadow-sm cursor-pointer ${
+                    modoNavegacao === 'HOJE'
+                      ? 'bg-teal-600 text-white shadow-teal-600/25 ring-2 ring-teal-400'
+                      : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
                   }`}
                 >
-                  {d === 'TODOS' ? 'Todas as Datas' : d === 'HOJE' ? 'Hoje' : d === 'SEMANA' ? 'Próximos 7 Dias' : d === 'MES' ? 'Este Mês' : 'Atrasadas'}
+                  <Sparkles size={14} className={modoNavegacao === 'HOJE' ? 'text-amber-300' : 'text-teal-600'} />
+                  <span>Cirurgias de Hoje</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                    modoNavegacao === 'HOJE' ? 'bg-teal-800 text-white' : 'bg-slate-200 text-slate-700'
+                  }`}>
+                    {cirurgiasHoje.length}
+                  </span>
                 </button>
-              ))}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModoNavegacao('PROXIMOS');
+                    setDataFilter('TODOS');
+                  }}
+                  className={`flex items-center gap-2 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-wide transition-all shadow-sm cursor-pointer ${
+                    modoNavegacao === 'PROXIMOS'
+                      ? 'bg-teal-600 text-white shadow-teal-600/25 ring-2 ring-teal-400'
+                      : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
+                  }`}
+                >
+                  <Calendar size={14} className={modoNavegacao === 'PROXIMOS' ? 'text-white' : 'text-slate-500'} />
+                  <span>Próximos Dias</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                    modoNavegacao === 'PROXIMOS' ? 'bg-teal-800 text-white' : 'bg-slate-200 text-slate-700'
+                  }`}>
+                    {cirurgiasFuturas.length}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModoNavegacao('TODAS');
+                    setDataFilter('TODOS');
+                  }}
+                  className={`flex items-center gap-2 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-wide transition-all shadow-sm cursor-pointer ${
+                    modoNavegacao === 'TODAS'
+                      ? 'bg-slate-900 text-white shadow-slate-900/25 ring-2 ring-slate-700'
+                      : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
+                  }`}
+                >
+                  <Scissors size={14} className={modoNavegacao === 'TODAS' ? 'text-teal-400' : 'text-slate-500'} />
+                  <span>Todas as Cirurgias Agendadas</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                    modoNavegacao === 'TODAS' ? 'bg-slate-800 text-white' : 'bg-slate-200 text-slate-700'
+                  }`}>
+                    {cirurgiasAtivas.length}
+                  </span>
+                </button>
+              </div>
+
+              {/* Botão de Impressão Oficial Destacado */}
+              <button
+                type="button"
+                onClick={() => handlePrintSchedule()}
+                className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl shadow-md shadow-emerald-600/20 hover:scale-[1.02] active:scale-[0.98] transition-all cursor-pointer uppercase self-stretch sm:self-auto justify-center"
+                title="Gerar versão oficial para impressão em formato A4"
+              >
+                <Printer size={16} />
+                <span>
+                  {modoNavegacao === 'HOJE' ? 'Imprimir Cirurgias do Dia' : modoNavegacao === 'PROXIMOS' ? 'Imprimir Programação' : 'Imprimir Grade Geral'}
+                </span>
+              </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-bold text-slate-400 uppercase text-[10px]">Status:</span>
-              {['TODOS', CirurgiaStatus.AGENDADA, CirurgiaStatus.EM_PREPARO, CirurgiaStatus.REALIZADA, CirurgiaStatus.CANCELADA].map(st => (
-                <button
-                  key={st}
-                  onClick={() => setStatusFilter(st)}
-                  className={`px-3 py-1 rounded-lg font-bold transition-all ${
-                    statusFilter === st 
-                      ? 'bg-slate-900 text-white shadow-sm' 
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  {st === 'TODOS' ? 'Todos os Status' : st}
-                </button>
-              ))}
+            {/* SELETOR DE DATAS FUTURAS (QUANDO EM 'PRÓXIMOS DIAS') */}
+            {modoNavegacao === 'PROXIMOS' && (
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3 bg-teal-50/70 border border-teal-200 rounded-xl">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="font-bold text-teal-900 text-xs flex items-center gap-1.5">
+                    <Calendar size={14} className="text-teal-600" /> Consultar Data Específica:
+                  </span>
+                  <input
+                    type="date"
+                    value={dataSelecionadaProximos}
+                    onChange={e => {
+                      setDataSelecionadaProximos(e.target.value);
+                      setProximosModoVisao('DATA_ESPECIFICA');
+                    }}
+                    className="px-3 py-1.5 bg-white border border-teal-300 rounded-lg text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-teal-500 shadow-2xs"
+                  />
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDataSelecionadaProximos(format(addDays(new Date(), 1), 'yyyy-MM-dd'));
+                        setProximosModoVisao('DATA_ESPECIFICA');
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                        proximosModoVisao === 'DATA_ESPECIFICA' && dataSelecionadaProximos === format(addDays(new Date(), 1), 'yyyy-MM-dd')
+                          ? 'bg-teal-700 text-white shadow-2xs'
+                          : 'bg-white hover:bg-teal-100 text-teal-800 border border-teal-200'
+                      }`}
+                    >
+                      Amanhã
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDataSelecionadaProximos(format(addDays(new Date(), 2), 'yyyy-MM-dd'));
+                        setProximosModoVisao('DATA_ESPECIFICA');
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                        proximosModoVisao === 'DATA_ESPECIFICA' && dataSelecionadaProximos === format(addDays(new Date(), 2), 'yyyy-MM-dd')
+                          ? 'bg-teal-700 text-white shadow-2xs'
+                          : 'bg-white hover:bg-teal-100 text-teal-800 border border-teal-200'
+                      }`}
+                    >
+                      +2 Dias
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDataSelecionadaProximos(format(addDays(new Date(), 7), 'yyyy-MM-dd'));
+                        setProximosModoVisao('DATA_ESPECIFICA');
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                        proximosModoVisao === 'DATA_ESPECIFICA' && dataSelecionadaProximos === format(addDays(new Date(), 7), 'yyyy-MM-dd')
+                          ? 'bg-teal-700 text-white shadow-2xs'
+                          : 'bg-white hover:bg-teal-100 text-teal-800 border border-teal-200'
+                      }`}
+                    >
+                      +1 Semana
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setProximosModoVisao(proximosModoVisao === 'TODAS_FUTURAS' ? 'DATA_ESPECIFICA' : 'TODAS_FUTURAS')}
+                      className={`px-3 py-1 rounded-lg text-[11px] font-black transition-all ${
+                        proximosModoVisao === 'TODAS_FUTURAS'
+                          ? 'bg-teal-800 text-white shadow-sm'
+                          : 'bg-white text-teal-800 border border-teal-200 hover:bg-teal-100'
+                      }`}
+                    >
+                      {proximosModoVisao === 'TODAS_FUTURAS' ? '✓ Todas as Futuras' : 'Ver Todas as Futuras'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="text-[11px] font-bold text-teal-900 bg-teal-100/60 px-3 py-1 rounded-lg border border-teal-200">
+                  {proximosModoVisao === 'DATA_ESPECIFICA' 
+                    ? `Data selecionada: ${format(parseISO(dataSelecionadaProximos), "dd/MM/yyyy (EEEE)", { locale: ptBR })}`
+                    : 'Exibindo todos os agendamentos futuros'}
+                </div>
+              </div>
+            )}
+
+            {/* FILTROS SECUNDÁRIOS DE STATUS */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-bold text-slate-400 uppercase text-[10px]">Filtrar Status:</span>
+                {['TODOS', CirurgiaStatus.AGENDADA, CirurgiaStatus.EM_PREPARO, CirurgiaStatus.REALIZADA, CirurgiaStatus.CANCELADA].map(st => (
+                  <button
+                    key={st}
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-2.5 py-1 rounded-lg font-bold transition-all text-[11px] ${
+                      statusFilter === st 
+                        ? 'bg-slate-900 text-white shadow-sm' 
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {st === 'TODOS' ? 'Todos os Status' : st}
+                  </button>
+                ))}
+              </div>
+
+              {modoNavegacao === 'TODAS' && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-bold text-slate-400 uppercase text-[10px]">Período:</span>
+                  {(['TODOS', 'SEMANA', 'MES', 'ATRASADAS'] as const).map(d => (
+                    <button
+                      key={d}
+                      onClick={() => setDataFilter(d)}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition-all text-[11px] ${
+                        dataFilter === d 
+                          ? 'bg-teal-600 text-white shadow-sm' 
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {d === 'TODOS' ? 'Todas as Datas' : d === 'SEMANA' ? '7 Dias' : d === 'MES' ? 'Este Mês' : 'Atrasadas'}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -773,6 +1120,47 @@ const SurgicalWaitlist: React.FC = () => {
       {/* ABA 1: FILA CIRÚRGICA */}
       {activeTab === 'fila' && (
         <div className="space-y-4">
+          {/* BANNER OFICIAL DA PROGRAMAÇÃO CIRÚRGICA — REQUISITO MANDATÓRIO */}
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-4 bg-gradient-to-r from-teal-50 via-teal-50/70 to-emerald-50/50 border border-teal-200 rounded-2xl shadow-xs">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="p-1.5 bg-teal-600 text-white rounded-lg shadow-sm">
+                  <Scissors size={16} />
+                </span>
+                <h3 className="text-base font-black text-slate-900 tracking-tight uppercase">
+                  {modoNavegacao === 'HOJE' 
+                    ? `PROGRAMAÇÃO CIRÚRGICA — ${format(new Date(), 'dd/MM/yyyy')}`
+                    : modoNavegacao === 'PROXIMOS' && proximosModoVisao === 'DATA_ESPECIFICA'
+                    ? `PROGRAMAÇÃO CIRÚRGICA — ${format(parseISO(dataSelecionadaProximos), 'dd/MM/yyyy')}`
+                    : modoNavegacao === 'PROXIMOS'
+                    ? 'PROGRAMAÇÃO CIRÚRGICA — PRÓXIMOS DIAS'
+                    : 'PROGRAMAÇÃO CIRÚRGICA — TODAS AS CIRURGIAS'}
+                </h3>
+                <span className="text-xs font-bold text-teal-800 bg-teal-100 border border-teal-300 px-2.5 py-0.5 rounded-full">
+                  {filteredCirurgias.length} {filteredCirurgias.length === 1 ? 'procedimento' : 'procedimentos'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 font-medium mt-1">
+                {modoNavegacao === 'HOJE'
+                  ? `Procedimentos cirúrgicos e castrações previstos para hoje, ${format(new Date(), "EEEE, dd 'de' MMMM", { locale: ptBR })}.`
+                  : modoNavegacao === 'PROXIMOS' && proximosModoVisao === 'DATA_ESPECIFICA'
+                  ? `Procedimentos programados para ${format(parseISO(dataSelecionadaProximos), "EEEE, dd 'de' MMMM", { locale: ptBR })}.`
+                  : 'Visão consolidada de procedimentos cirúrgicos programados no SISBEM.'}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => handlePrintSchedule()}
+              className="flex items-center gap-2 px-5 py-2.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-black rounded-xl shadow-md shadow-teal-700/20 hover:scale-[1.02] active:scale-[0.98] transition-all cursor-pointer uppercase shrink-0"
+              title="Imprimir esta programação cirúrgica em formato A4"
+            >
+              <Printer size={16} />
+              <span>
+                {modoNavegacao === 'HOJE' ? 'IMPRIMIR CIRURGIAS DO DIA' : 'IMPRIMIR CIRURGIAS DA DATA'}
+              </span>
+            </button>
+          </div>
           {filteredCirurgias.length === 0 ? (
             <div className="bg-white p-12 rounded-2xl border border-dashed border-slate-300 text-center space-y-3">
               <div className="bg-slate-100 w-16 h-16 rounded-full flex items-center justify-center mx-auto text-slate-400">
@@ -837,7 +1225,18 @@ const SurgicalWaitlist: React.FC = () => {
                           <Link to={`/animais/ficha/${c.animalId}`} className="text-lg font-black text-slate-900 hover:text-teal-600 transition-colors uppercase truncate">
                             {animal?.nome || 'Animal sem identificação'}
                           </Link>
-                          <span className="text-xs text-slate-500 font-bold">({animal?.especie} - {animal?.raca})</span>
+                          <span className="text-xs text-slate-500 font-bold">
+                            ({animal?.especie || 'Cão'} • {animal?.raca || 'SRD'}{animal?.sexo ? ` • ${animal.sexo}` : ''}{animal?.idade ? ` • ${animal.idade}` : ''})
+                          </span>
+                          {animal?.peso ? (
+                            <span className="text-[11px] font-black text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-md shadow-2xs">
+                              Peso: {animal.peso} kg
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-slate-400 font-medium">
+                              (Peso não informado)
+                            </span>
+                          )}
                           {getStatusBadge(c.status)}
                           {c.prioridade === CirurgiaPrioridade.URGENTE && (
                             <span className="bg-rose-100 text-rose-800 text-[9px] font-black px-2 py-0.5 rounded uppercase">Urgente</span>
@@ -854,11 +1253,9 @@ const SurgicalWaitlist: React.FC = () => {
                               {format(dataCirurgia, "dd/MM/yyyy (eeee)", { locale: ptBR })}
                             </strong>
                           </span>
-                          {c.horario && (
-                            <span className="flex items-center gap-1 font-mono font-bold bg-slate-100 px-2 py-0.5 rounded text-slate-700">
-                              <Clock size={12} /> {c.horario}
-                            </span>
-                          )}
+                          <span className="flex items-center gap-1 font-mono font-bold bg-slate-100 px-2 py-0.5 rounded text-slate-700">
+                            <Clock size={12} /> {c.horario || '08:30'} ({c.turno || 'MANHÃ'})
+                          </span>
                         </div>
 
                         {/* Detalhes de Tutor ou Solicitante */}
@@ -1222,9 +1619,9 @@ const SurgicalWaitlist: React.FC = () => {
                   className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-800 focus:ring-2 focus:ring-teal-500 outline-none"
                 >
                   <option value="">Selecione o animal...</option>
-                  {animals.map(a => (
+                  {modalAnimalsOptions.map(a => (
                     <option key={a.id} value={a.id}>
-                      {a.nome.toUpperCase()} ({a.especie} - {a.sexo} - {a.raca}) {a.castrado ? '✓ Castrado' : '⚠️ Não Castrado'} {a.temTutor ? `[Tutor: ${a.tutor?.nomeCompleto}]` : '[Resgate]'}
+                      {a.nome.toUpperCase()} ({a.especie} - {a.sexo} - {a.raca}) {a.castrado ? '✓ Castrado' : '⚠️ Não Castrado'} {a.temTutor ? `[Tutor: ${a.tutor?.nomeCompleto || 'Particular'}]` : '[Resgate]'}
                     </option>
                   ))}
                 </select>
@@ -1397,9 +1794,14 @@ const SurgicalWaitlist: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-6 py-2.5 bg-teal-600 text-white text-xs font-black rounded-xl shadow-lg shadow-teal-600/20 hover:bg-teal-700 transition-all"
+                  disabled={isSavingAgendamento}
+                  className="px-6 py-2.5 bg-teal-600 text-white text-xs font-black rounded-xl shadow-lg shadow-teal-600/20 hover:bg-teal-700 transition-all disabled:opacity-60 cursor-pointer"
                 >
-                  {editingCirurgia ? 'Salvar Alterações' : 'Confirmar Agendamento'}
+                  {isSavingAgendamento
+                    ? 'Salvando no SISBEM...'
+                    : editingCirurgia
+                    ? 'Salvar Alterações'
+                    : 'Confirmar Agendamento'}
                 </button>
               </div>
             </form>

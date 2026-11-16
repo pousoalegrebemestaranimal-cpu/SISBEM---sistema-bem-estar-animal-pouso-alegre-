@@ -268,6 +268,7 @@ const AnimalDetail: React.FC = () => {
 
     window.addEventListener('sisbem-occupations-changed', handleUpdate);
     window.addEventListener('sisbem-animals-changed', handleUpdate);
+    window.addEventListener('sisbem-surgeries-changed', handleUpdate);
     window.addEventListener('sisbem-kennels-changed', handleUpdate);
     window.addEventListener('sisbem-settings-changed', handleUpdate);
     window.addEventListener('storage', handleUpdate);
@@ -275,6 +276,7 @@ const AnimalDetail: React.FC = () => {
     return () => {
       window.removeEventListener('sisbem-occupations-changed', handleUpdate);
       window.removeEventListener('sisbem-animals-changed', handleUpdate);
+      window.removeEventListener('sisbem-surgeries-changed', handleUpdate);
       window.removeEventListener('sisbem-kennels-changed', handleUpdate);
       window.removeEventListener('sisbem-settings-changed', handleUpdate);
       window.removeEventListener('storage', handleUpdate);
