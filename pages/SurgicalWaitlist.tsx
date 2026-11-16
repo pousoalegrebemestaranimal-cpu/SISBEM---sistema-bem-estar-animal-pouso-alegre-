@@ -13,7 +13,8 @@ import { format, isToday, isTomorrow, isPast, parseISO, startOfDay, addDays } fr
 import { ptBR } from 'date-fns/locale';
 import { generatePrintHTML } from '../utils/printPrescription';
 import { printSurgicalScheduleSafely } from '../utils/printSurgicalSchedule';
-import { fetchAnimalById, fetchSurgeriesJoinedFromSupabase } from '../src/lib/supabaseQueries';
+import { fetchAnimalById, fetchSurgeriesJoinedFromSupabase, fetchUncastratedInternalAnimalsFromSupabase, CLOSED_ANIMAL_CONDITIONS } from '../src/lib/supabaseQueries';
+import { getSpTodayStr, getSpTodayParts, toSpDateKey } from '../src/lib/dateUtils';
 
 const SurgicalWaitlist: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -29,6 +30,7 @@ const SurgicalWaitlist: React.FC = () => {
 
   const [cirurgias, setCirurgias] = useState<CirurgiaJoined[]>([]);
   const [animals, setAnimals] = useState<AnimalJoined[]>([]);
+  const [officialUncastratedAnimals, setOfficialUncastratedAnimals] = useState<AnimalJoined[] | null>(null);
   const [users, setUsers] = useState<User[]>([]);
 
   // Navegação Temporal Primária da Fila (CIRURGIAS DE HOJE é selecionada por padrão)
@@ -96,6 +98,13 @@ const SurgicalWaitlist: React.FC = () => {
         }
       })
       .catch(err => console.warn('Aviso ao atualizar fila cirúrgica do Supabase:', err));
+
+    // Busca contagem e lista oficial de animais internos não castrados sob custódia
+    fetchUncastratedInternalAnimalsFromSupabase()
+      .then(remoteUncastrated => {
+        setOfficialUncastratedAnimals(remoteUncastrated);
+      })
+      .catch(err => console.warn('Aviso ao atualizar animais não castrados do Supabase:', err));
   };
 
   useEffect(() => {
@@ -182,10 +191,9 @@ const SurgicalWaitlist: React.FC = () => {
 
   // Estatísticas do Topo
   const stats = useMemo(() => {
-    const todayStr = format(new Date(), 'yyyy-MM-dd');
-    const now = new Date();
-    const thisMonth = now.getMonth();
-    const thisYear = now.getFullYear();
+    const todayStr = getSpTodayStr();
+    const { year: thisYear, month: thisMonth } = getSpTodayParts();
+    const currentMonthPrefix = `${thisYear}-${String(thisMonth + 1).padStart(2, '0')}`;
 
     const agendadasHoje = cirurgias.filter(c => 
       c.dataAgendada === todayStr && c.status !== CirurgiaStatus.CANCELADA
@@ -197,18 +205,21 @@ const SurgicalWaitlist: React.FC = () => {
 
     const realizadasMes = cirurgias.filter(c => {
       if (c.status !== CirurgiaStatus.REALIZADA || !c.dataRealizacao) return false;
-      const d = parseISO(c.dataRealizacao);
-      return d.getMonth() === thisMonth && d.getFullYear() === thisYear;
+      const key = toSpDateKey(c.dataRealizacao);
+      return !!key && key.startsWith(currentMonthPrefix);
     }).length;
 
-    const naoCastrados = animals.filter(a => 
-      !a.temTutor && !a.castrado && ![AnimalCondicao.OBITO, AnimalCondicao.SOLTURA, AnimalCondicao.ADOTADO].includes(a.condicao)
-    ).length;
+    const closedSet = new Set<string>(CLOSED_ANIMAL_CONDITIONS as unknown as string[]);
+    const sourceUncastrated = officialUncastratedAnimals !== null
+      ? officialUncastratedAnimals
+      : animals.filter(a => !a.temTutor && !a.castrado && !closedSet.has(a.condicao));
+
+    const naoCastrados = sourceUncastrated.length;
 
     return { agendadasHoje, filaAtiva, realizadasMes, naoCastrados };
-  }, [cirurgias, animals]);
+  }, [cirurgias, animals, officialUncastratedAnimals]);
 
-  const todayStr = format(new Date(), 'yyyy-MM-dd');
+  const todayStr = getSpTodayStr();
   
   const cirurgiasHoje = useMemo(() => {
     return cirurgias.filter(c => c.dataAgendada === todayStr && c.status !== CirurgiaStatus.CANCELADA);
@@ -317,11 +328,13 @@ const SurgicalWaitlist: React.FC = () => {
   // Animais não castrados que estão sem agendamento futuro ativo (apenas animais internos do Centro)
   const animaisPendentesSemAgendamento = useMemo(() => {
     const search = searchTerm.toLowerCase().trim();
-    return animals.filter(a => {
+    const closedSet = new Set<string>(CLOSED_ANIMAL_CONDITIONS as unknown as string[]);
+    const sourceList = officialUncastratedAnimals !== null ? officialUncastratedAnimals : animals;
+    return sourceList.filter(a => {
       // Restringe exclusivamente a animais internos (sem tutor) sob responsabilidade do Centro
       if (a.temTutor) return false;
       if (a.castrado) return false;
-      if ([AnimalCondicao.OBITO, AnimalCondicao.SOLTURA, AnimalCondicao.ADOTADO].includes(a.condicao)) return false;
+      if (closedSet.has(a.condicao)) return false;
       if (a.agendamentoCastracaoAtivo) return false; // Já tem agendamento ativo
 
       if (especieFilter !== 'TODAS' && a.especie !== especieFilter) return false;
@@ -334,7 +347,7 @@ const SurgicalWaitlist: React.FC = () => {
       const sol = a.solicitante?.nomeCompleto?.toLowerCase() || '';
       return nome.includes(search) || raca.includes(search) || sol.includes(search);
     });
-  }, [animals, searchTerm, especieFilter, origemFilter]);
+  }, [officialUncastratedAnimals, animals, searchTerm, especieFilter, origemFilter]);
 
   // Agrupamento por dia para visão de Calendário
   const cirurgiasPorData = useMemo(() => {

@@ -1233,15 +1233,29 @@ export interface DashboardMetrics {
   lastUpdated: string;
 }
 
+export const CLOSED_ANIMAL_CONDITIONS = [
+  'Adotado', 'ADOTADO',
+  'Óbito', 'ÓBITO', 'Obito', 'OBITO',
+  'Soltura', 'SOLTURA',
+  'Alta', 'ALTA'
+] as const;
+
+const CLOSED_CONDITIONS_IN_FILTER = `(${CLOSED_ANIMAL_CONDITIONS.map(c => `"${c}"`).join(',')})`;
+
 /**
  * Consulta Agregada Oficial para o Dashboard Geral do SISBEM:
  * Executa contagens nativas (count: 'exact', head: true) diretamente no Supabase,
  * garantindo dados oficiais e atualizados de todos os animais do centro, sem tráfego de dados pesados.
  */
 export async function fetchDashboardMetrics(): Promise<DashboardMetrics> {
-  const now = new Date();
-  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-  const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59).toISOString().split('T')[0];
+  const { getSpTodayParts, addDaysToDateStr, isDateInSpPeriod } = await import('./dateUtils');
+  const { year, month } = getSpTodayParts();
+  const monthPadded = String(month + 1).padStart(2, '0');
+  const lastDayNum = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const startOfMonth = `${year}-${monthPadded}-01`;
+  const endOfMonth = `${year}-${monthPadded}-${String(lastDayNum).padStart(2, '0')}`;
+  const bufferedStart = addDaysToDateStr(startOfMonth, -1);
+  const bufferedEnd = addDaysToDateStr(endOfMonth, 2);
 
   const [
     totalRes,
@@ -1251,25 +1265,25 @@ export async function fetchDashboardMetrics(): Promise<DashboardMetrics> {
     adocRes,
     castrRes,
     cirRes,
-    resgRes,
+    resgRowsRes,
     recentRes
   ] = await Promise.all([
     supabase
       .from('animals')
       .select('id', { count: 'exact', head: true })
       .eq('tem_tutor', false)
-      .not('condicao', 'in', '("ADOTADO","ÓBITO","OBITO","SOLTURA","ALTA")'),
+      .not('condicao', 'in', CLOSED_CONDITIONS_IN_FILTER),
     supabase
       .from('animals')
       .select('id', { count: 'exact', head: true })
       .eq('tem_tutor', false)
-      .not('condicao', 'in', '("ADOTADO","ÓBITO","OBITO","SOLTURA","ALTA")')
+      .not('condicao', 'in', CLOSED_CONDITIONS_IN_FILTER)
       .in('especie', ['Cão', 'CAO', 'C\u00e3o']),
     supabase
       .from('animals')
       .select('id', { count: 'exact', head: true })
       .eq('tem_tutor', false)
-      .not('condicao', 'in', '("ADOTADO","ÓBITO","OBITO","SOLTURA","ALTA")')
+      .not('condicao', 'in', CLOSED_CONDITIONS_IN_FILTER)
       .in('especie', ['Gato', 'GATO']),
     supabase
       .from('animals')
@@ -1285,7 +1299,7 @@ export async function fetchDashboardMetrics(): Promise<DashboardMetrics> {
       .from('animals')
       .select('id', { count: 'exact', head: true })
       .eq('tem_tutor', false)
-      .not('condicao', 'in', '("ADOTADO","ÓBITO","OBITO","SOLTURA","ALTA")')
+      .not('condicao', 'in', CLOSED_CONDITIONS_IN_FILTER)
       .eq('castrado', false),
     supabase
       .from('surgeries')
@@ -1293,16 +1307,19 @@ export async function fetchDashboardMetrics(): Promise<DashboardMetrics> {
       .in('status', ['Agendada', 'AGENDADA', 'Em Pré-operatório', 'EM_PREPARO']),
     supabase
       .from('animals')
-      .select('id', { count: 'exact', head: true })
+      .select('id, data_resgate, data_cadastro')
       .eq('tem_tutor', false)
-      .gte('data_resgate', startOfMonth)
-      .lte('data_resgate', endOfMonth),
+      .or(`and(data_resgate.gte.${bufferedStart},data_resgate.lte.${bufferedEnd}),and(data_resgate.is.null,data_cadastro.gte.${bufferedStart},data_cadastro.lte.${bufferedEnd})`),
     supabase
       .from('animals')
       .select('id, nome, especie, raca, condicao, local_resgate, data_resgate, foto')
       .order('data_resgate', { ascending: false })
       .limit(10)
   ]);
+
+  const resgatesMesCount = (resgRowsRes.data || []).filter((r: any) =>
+    isDateInSpPeriod(r.data_resgate || r.data_cadastro, startOfMonth, endOfMonth)
+  ).length;
 
   return {
     total: totalRes.count || 0,
@@ -1312,7 +1329,7 @@ export async function fetchDashboardMetrics(): Promise<DashboardMetrics> {
     disponivelAdocao: adocRes.count || 0,
     naoCastrados: castrRes.count || 0,
     cirurgiasAgendadas: cirRes.count || 0,
-    resgatesMes: resgRes.count || 0,
+    resgatesMes: resgatesMesCount,
     recentRescues: (recentRes.data || []).map((r: any) => ({
       id: r.id,
       nome: r.nome || 'Sem nome',
@@ -1326,6 +1343,540 @@ export async function fetchDashboardMetrics(): Promise<DashboardMetrics> {
     lastUpdated: new Date().toISOString()
   };
 }
+
+/**
+ * Busca a lista oficial no Supabase de animais internos (sem tutor) sob custódia ativa
+ * que ainda não foram castrados (sem depender do cache local de 40 itens).
+ */
+export async function fetchUncastratedInternalAnimalsFromSupabase(): Promise<AnimalJoined[]> {
+  const { data: rows, error } = await supabase
+    .from('animals')
+    .select(`
+      id, nome, peso, idade, cor_pelagem, especie, raca, porte, sexo, castrado,
+      microchipado, numero_microchip, tem_tutor, local_resgate, data_resgate, motivo,
+      data_cadastro, usuario_responsavel_id, solicitante_id, tutor_id, condicao, resgate_samuvet,
+      solicitantes (id, nome_completo, cpf, telefone, tipo, codigo_ong, responsavel)
+    `)
+    .eq('tem_tutor', false)
+    .eq('castrado', false)
+    .not('condicao', 'in', CLOSED_CONDITIONS_IN_FILTER)
+    .order('data_cadastro', { ascending: false });
+
+  if (error || !rows) {
+    throw new Error(error?.message || 'Erro ao buscar animais não castrados no Supabase');
+  }
+
+  const { data: activeSurgeries } = await supabase
+    .from('surgeries')
+    .select('id, animal_id, data_agendada, horario, turno, tipo_cirurgia, status, prioridade, veterinario_responsavel_id, veterinario_responsavel_nome, observacoes_pre_operatorias, data_cadastro, usuario_criador_id')
+    .in('status', ['Agendada', 'AGENDADA', 'Em Pré-operatório', 'EM_PREPARO']);
+
+  const activeSurgMap = new Map<string, AgendamentoCirurgia>();
+  (activeSurgeries || []).forEach((s: any) => {
+    const mapped = mapSupabaseToSurgery(s);
+    const tipoLower = (mapped.tipoCirurgia || '').toLowerCase();
+    if (tipoLower.includes('castra') || tipoLower.includes('osh') || tipoLower.includes('orquiectomia')) {
+      if (!activeSurgMap.has(mapped.animalId)) {
+        activeSurgMap.set(mapped.animalId, mapped);
+      }
+    }
+  });
+
+  return rows.map((row: any) => {
+    const base = mapSupabaseToAnimal(row);
+    const solicitante = row.solicitantes ? mapSupabaseToSolicitante(row.solicitantes) : undefined;
+    return {
+      ...base,
+      foto: '',
+      solicitante,
+      agendamentoCastracaoAtivo: activeSurgMap.get(base.id),
+    } as AnimalJoined;
+  });
+}
+
+export interface OfficialReportAnimalRow {
+  id: string;
+  nome: string;
+  especie: string;
+  raca: string;
+  porte: string;
+  sexo: string;
+  castrado: boolean;
+  microchipado?: boolean;
+  numeroMicrochip?: string;
+  temTutor: boolean;
+  localResgate: string;
+  dataResgate: string;
+  dataCadastro: string;
+  condicao: string;
+  resgateSamuvet: boolean;
+  solicitanteNome?: string;
+  solicitanteTipo?: string;
+}
+
+export interface OfficialReportRecordRow {
+  id: string;
+  animalId: string;
+  veterinarioId: string;
+  dataAtendimento: string;
+  diagnosticoClinico: string;
+  tratamentoAmbulatorial: string;
+  observacoesGerais: string;
+  statusResultante: string;
+  prescriptionsCount: number;
+  animal?: {
+    id: string;
+    nome: string;
+    especie: string;
+    porte: string;
+    sexo: string;
+    temTutor: boolean;
+    resgateSamuvet: boolean;
+    condicao: string;
+    solicitanteTipo?: string;
+  };
+}
+
+export interface OfficialReportSurgeryRow {
+  id: string;
+  animalId: string;
+  dataAgendada: string;
+  dataRealizacao?: string;
+  horario?: string;
+  turno?: string;
+  tipoCirurgia: string;
+  status: string;
+  prioridade: string;
+  veterinarioResponsavelId?: string;
+  veterinarioResponsavelNome?: string;
+  realizadaPorId?: string;
+  realizadaPorNome?: string;
+  observacoesPreOperatorias?: string;
+  observacoesPosOperatorias?: string;
+  motivoCancelamento?: string;
+  dataCadastro: string;
+  animal?: {
+    id: string;
+    nome: string;
+    especie: string;
+    sexo: string;
+    porte: string;
+    temTutor: boolean;
+    numeroMicrochip?: string;
+  };
+}
+
+export interface OfficialReportOutcomeRow {
+  id: string;
+  animalId: string;
+  animalNome: string;
+  animalEspecie: string;
+  animalTemTutor: boolean | null;
+  statusAnterior: string | null;
+  statusNovo: string;
+  dataAlteracao: string;
+  causaObito?: string;
+  usuarioId?: string;
+  source: 'animal_outcome' | 'status_log';
+}
+
+export interface OfficialReportOccupationRow {
+  id: string;
+  kennelId: string;
+  kennelName: string;
+  kennelType?: string;
+  animalId: string;
+  animalNome: string;
+  animalEspecie?: string;
+  animalTemTutor?: boolean;
+  animalCondicao?: string;
+  entryDate: string;
+  exitDate?: string;
+  justification: string;
+  entryInPeriod: boolean;
+  exitInPeriod: boolean;
+  isHospitalDischarge: boolean;
+}
+
+export interface OfficialReportData {
+  rescues: OfficialReportAnimalRow[];
+  records: OfficialReportRecordRow[];
+  surgeries: OfficialReportSurgeryRow[];
+  outcomes: OfficialReportOutcomeRow[];
+  occupations: OfficialReportOccupationRow[];
+  usersById: Record<string, { id: string; name: string; crmv?: string; role?: string }>;
+  limitations: string[];
+  fetchedAt: string;
+}
+
+async function fetchAllPaged<T = any>(
+  buildQuery: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>,
+  pageSize = 1000
+): Promise<T[]> {
+  const all: T[] = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await buildQuery(offset, offset + pageSize - 1);
+    if (error) throw new Error(error.message || 'Erro ao consultar dados oficiais no Supabase');
+    const batch = data || [];
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+  return all;
+}
+
+/**
+ * Consulta oficial e enxuta ao Supabase para o Painel de Relatórios (ReportsPage.tsx).
+ * Traz exclusivamente as colunas necessárias para cálculos, tabelas analíticas, impressão e CSV,
+ * filtradas pelo período em America/Sao_Paulo e sem carregar fotos em Base64 ou anexos.
+ */
+export async function fetchOfficialReportData(bounds: {
+  startDateStr: string;
+  endDateStr: string;
+  startUtcIso: string;
+  endUtcIso: string;
+  bufferedStartStr: string;
+  bufferedEndStr: string;
+}): Promise<OfficialReportData> {
+  const { isDateInSpPeriod, toSpDateKey } = await import('./dateUtils');
+
+  const [
+    rescueRows,
+    recordRows,
+    surgeryRows,
+    outcomeAnimalsRows,
+    statusLogRows,
+    occupationRows,
+    usersRows,
+  ] = await Promise.all([
+    // 1. Resgates / Acolhimentos (tem_tutor = false no período)
+    fetchAllPaged<any>((from, to) =>
+      supabase
+        .from('animals')
+        .select('id, nome, especie, raca, porte, sexo, castrado, microchipado, numero_microchip, tem_tutor, local_resgate, data_resgate, data_cadastro, condicao, resgate_samuvet, solicitante_id, solicitantes(id, nome_completo, tipo)')
+        .eq('tem_tutor', false)
+        .or(`and(data_resgate.gte.${bounds.bufferedStartStr},data_resgate.lte.${bounds.bufferedEndStr}),and(data_resgate.is.null,data_cadastro.gte.${bounds.bufferedStartStr},data_cadastro.lte.${bounds.bufferedEndStr})`)
+        .order('data_resgate', { ascending: false })
+        .range(from, to)
+    ),
+
+    // 2. Atendimentos clínicos efetivos (inativo = false no período)
+    fetchAllPaged<any>((from, to) =>
+      supabase
+        .from('clinical_records')
+        .select('id, animal_id, veterinario_id, data_atendimento, inativo, diagnostico_clinico, tratamento_ambulatorial, observacoes_gerais, status_resultante, animals!left(id, nome, especie, porte, sexo, tem_tutor, resgate_samuvet, condicao, solicitantes(tipo))')
+        .eq('inativo', false)
+        .gte('data_atendimento', bounds.startUtcIso)
+        .lte('data_atendimento', bounds.endUtcIso)
+        .order('data_atendimento', { ascending: false })
+        .range(from, to)
+    ),
+
+    // 3. Cirurgias e castrações relacionadas ao período (agendamento ou realização)
+    fetchAllPaged<any>((from, to) =>
+      supabase
+        .from('surgeries')
+        .select('id, animal_id, data_agendada, horario, turno, tipo_cirurgia, status, prioridade, veterinario_responsavel_id, veterinario_responsavel_nome, observacoes_pre_operatorias, observacoes_pos_operatorias, data_realizacao, realizada_por_id, realizada_por_nome, motivo_cancelamento, data_cadastro, animals!left(id, nome, especie, sexo, porte, tem_tutor, numero_microchip)')
+        .or(`and(data_realizacao.gte.${bounds.bufferedStartStr},data_realizacao.lte.${bounds.bufferedEndStr}),and(data_agendada.gte.${bounds.bufferedStartStr},data_agendada.lte.${bounds.bufferedEndStr})`)
+        .order('data_agendada', { ascending: false })
+        .range(from, to)
+    ),
+
+    // 4a. Animais com desfechos oficiais (Adotado, Óbito, Soltura, Alta)
+    fetchAllPaged<any>((from, to) =>
+      supabase
+        .from('animals')
+        .select('id, nome, especie, tem_tutor, condicao, causa_obito, data_adocao, data_obito, data_soltura, data_resgate, data_cadastro')
+        .in('condicao', ['Adotado', 'ADOTADO', 'Óbito', 'ÓBITO', 'Obito', 'OBITO', 'Soltura', 'SOLTURA', 'Alta', 'ALTA'])
+        .range(from, to)
+    ),
+
+    // 4b. Histórico de status_logs no período (quando registrado)
+    fetchAllPaged<any>((from, to) =>
+      supabase
+        .from('status_logs')
+        .select('id, animal_id, status_anterior, status_novo, data_alteracao, usuario_id, prontuario_id, animals!left(id, nome, especie, tem_tutor, causa_obito)')
+        .gte('data_alteracao', bounds.startUtcIso)
+        .lte('data_alteracao', bounds.endUtcIso)
+        .order('data_alteracao', { ascending: false })
+        .range(from, to)
+    ),
+
+    // 5. Ocupações / internações de baias com entrada ou saída no período
+    fetchAllPaged<any>((from, to) =>
+      supabase
+        .from('kennel_occupations')
+        .select('id, kennel_id, animal_id, entry_date, exit_date, justification, kennels!left(id, name, type), animals!left(id, nome, especie, tem_tutor, condicao)')
+        .or(`and(entry_date.gte.${bounds.startUtcIso},entry_date.lte.${bounds.endUtcIso}),and(exit_date.gte.${bounds.startUtcIso},exit_date.lte.${bounds.endUtcIso})`)
+        .order('entry_date', { ascending: false })
+        .range(from, to)
+    ),
+
+    // 6. Usuários / veterinários para exibição nominal (somente metadados leves)
+    supabase.from('users').select('id, name, crmv, role')
+  ]);
+
+  // Busca contagem leve de receitas por prontuário do período (sem blobs)
+  const recordIds = recordRows.map((r: any) => r.id).filter(Boolean);
+  const rxCountByRecord = new Map<string, number>();
+  if (recordIds.length > 0) {
+    const chunkSize = 150;
+    const chunks: string[][] = [];
+    for (let i = 0; i < recordIds.length; i += chunkSize) {
+      chunks.push(recordIds.slice(i, i + chunkSize));
+    }
+    const rxResponses = await Promise.all(
+      chunks.map(chunk => supabase.from('prescriptions').select('prontuario_id').in('prontuario_id', chunk))
+    );
+    rxResponses.forEach(res => {
+      (res.data || []).forEach((rx: any) => {
+        if (rx.prontuario_id) {
+          rxCountByRecord.set(rx.prontuario_id, (rxCountByRecord.get(rx.prontuario_id) || 0) + 1);
+        }
+      });
+    });
+  }
+
+  const usersById: Record<string, { id: string; name: string; crmv?: string; role?: string }> = {};
+  (usersRows.data || []).forEach((u: any) => {
+    if (u?.id) {
+      usersById[u.id] = { id: u.id, name: u.name || 'Profissional SISBEM', crmv: u.crmv || undefined, role: u.role || undefined };
+    }
+  });
+
+  // Filtragem exata em America/Sao_Paulo para resgates
+  const rescues: OfficialReportAnimalRow[] = rescueRows
+    .filter((a: any) => isDateInSpPeriod(a.data_resgate || a.data_cadastro, bounds.startDateStr, bounds.endDateStr))
+    .map((a: any) => ({
+      id: a.id,
+      nome: a.nome || 'Sem Nome',
+      especie: a.especie || 'Cão',
+      raca: a.raca || 'SRD',
+      porte: a.porte || 'Médio',
+      sexo: a.sexo || 'Macho',
+      castrado: !!a.castrado,
+      microchipado: !!a.microchipado,
+      numeroMicrochip: a.numero_microchip || undefined,
+      temTutor: !!a.tem_tutor,
+      localResgate: a.local_resgate || '',
+      dataResgate: a.data_resgate || a.data_cadastro || '',
+      dataCadastro: a.data_cadastro || '',
+      condicao: a.condicao || '',
+      resgateSamuvet: !!a.resgate_samuvet,
+      solicitanteNome: a.solicitantes?.nome_completo || undefined,
+      solicitanteTipo: a.solicitantes?.tipo || undefined,
+    }));
+
+  // Filtragem exata para atendimentos clínicos finalizados (exclui rascunhos/não finalizados)
+  const NON_FINALIZED_RECORD_STATUSES = new Set(['Rascunho', 'RASCUNHO', 'Em Andamento', 'EM_ANDAMENTO', 'Cancelado', 'CANCELADO']);
+  const records: OfficialReportRecordRow[] = recordRows
+    .filter((r: any) => {
+      if (r.inativo) return false;
+      if (r.status_resultante && NON_FINALIZED_RECORD_STATUSES.has(r.status_resultante)) return false;
+      return isDateInSpPeriod(r.data_atendimento, bounds.startDateStr, bounds.endDateStr);
+    })
+    .map((r: any) => ({
+      id: r.id,
+      animalId: r.animal_id,
+      veterinarioId: r.veterinario_id,
+      dataAtendimento: r.data_atendimento,
+      diagnosticoClinico: r.diagnostico_clinico || '',
+      tratamentoAmbulatorial: r.tratamento_ambulatorial || '',
+      observacoesGerais: r.observacoes_gerais || '',
+      statusResultante: r.status_resultante || '',
+      prescriptionsCount: rxCountByRecord.get(r.id) || 0,
+      animal: r.animals ? {
+        id: r.animals.id,
+        nome: r.animals.nome || 'Sem Nome',
+        especie: r.animals.especie || '',
+        porte: r.animals.porte || '',
+        sexo: r.animals.sexo || '',
+        temTutor: !!r.animals.tem_tutor,
+        resgateSamuvet: !!r.animals.resgate_samuvet,
+        condicao: r.animals.condicao || '',
+        solicitanteTipo: r.animals.solicitantes?.tipo || undefined,
+      } : undefined,
+    }));
+
+  // Cirurgias no período (usando dataRealizacao para realizadas, dataAgendada para agendadas/canceladas)
+  const surgeries: OfficialReportSurgeryRow[] = surgeryRows
+    .filter((s: any) => {
+      const statusUpper = String(s.status || '').toUpperCase();
+      const isRealized = statusUpper === 'REALIZADA' || statusUpper === 'CONCLUIDA';
+      const refDate = isRealized ? (s.data_realizacao || s.data_agendada) : s.data_agendada;
+      return isDateInSpPeriod(refDate, bounds.startDateStr, bounds.endDateStr);
+    })
+    .map((s: any) => ({
+      id: s.id,
+      animalId: s.animal_id,
+      dataAgendada: s.data_agendada || '',
+      dataRealizacao: s.data_realizacao || undefined,
+      horario: s.horario || undefined,
+      turno: s.turno || undefined,
+      tipoCirurgia: s.tipo_cirurgia || '',
+      status: s.status || '',
+      prioridade: s.prioridade || '',
+      veterinarioResponsavelId: s.veterinario_responsavel_id || undefined,
+      veterinarioResponsavelNome: s.veterinario_responsavel_nome || undefined,
+      realizadaPorId: s.realizada_por_id || undefined,
+      realizadaPorNome: s.realizada_por_nome || undefined,
+      observacoesPreOperatorias: s.observacoes_pre_operatorias || undefined,
+      observacoesPosOperatorias: s.observacoes_pos_operatorias || undefined,
+      motivoCancelamento: s.motivo_cancelamento || undefined,
+      dataCadastro: s.data_cadastro || '',
+      animal: s.animals ? {
+        id: s.animals.id,
+        nome: s.animals.nome || 'Paciente',
+        especie: s.animals.especie || '',
+        sexo: s.animals.sexo || '',
+        porte: s.animals.porte || '',
+        temTutor: !!s.animals.tem_tutor,
+        numeroMicrochip: s.animals.numero_microchip || undefined,
+      } : undefined,
+    }));
+
+  // Desfechos oficiais consolidando public.animals + public.status_logs (sem duplicar o mesmo animal+desfecho)
+  const outcomes: OfficialReportOutcomeRow[] = [];
+  const outcomeDedup = new Set<string>();
+  let outcomesMissingDate = 0;
+
+  outcomeAnimalsRows.forEach((a: any) => {
+    const condUpper = String(a.condicao || '').toUpperCase();
+    let canonicalStatus = '';
+    let eventDate: string | null = null;
+
+    if (condUpper === 'ADOTADO') {
+      canonicalStatus = AnimalCondicao.ADOTADO;
+      eventDate = a.data_adocao || null;
+    } else if (condUpper === 'ÓBITO' || condUpper === 'OBITO') {
+      canonicalStatus = AnimalCondicao.OBITO;
+      eventDate = a.data_obito || null;
+    } else if (condUpper === 'SOLTURA') {
+      canonicalStatus = AnimalCondicao.SOLTURA;
+      eventDate = a.data_soltura || null;
+    } else if (condUpper === 'ALTA') {
+      canonicalStatus = AnimalCondicao.ALTA;
+      eventDate = null;
+    }
+
+    if (!canonicalStatus) return;
+    if (!eventDate) {
+      outcomesMissingDate++;
+      return;
+    }
+
+    if (isDateInSpPeriod(eventDate, bounds.startDateStr, bounds.endDateStr)) {
+      const dedupKey = `${a.id}::${canonicalStatus}`;
+      outcomeDedup.add(dedupKey);
+      outcomes.push({
+        id: `animal-${a.id}-${canonicalStatus}`,
+        animalId: a.id,
+        animalNome: a.nome || 'Sem Nome',
+        animalEspecie: a.especie || '',
+        animalTemTutor: typeof a.tem_tutor === 'boolean' ? a.tem_tutor : null,
+        statusAnterior: null,
+        statusNovo: canonicalStatus,
+        dataAlteracao: eventDate,
+        causaObito: a.causa_obito || undefined,
+        source: 'animal_outcome',
+      });
+    }
+  });
+
+  statusLogRows.forEach((l: any) => {
+    if (!isDateInSpPeriod(l.data_alteracao, bounds.startDateStr, bounds.endDateStr)) return;
+    const novoUpper = String(l.status_novo || '').toUpperCase();
+    let canonical = l.status_novo || '';
+    if (novoUpper === 'ADOTADO') canonical = AnimalCondicao.ADOTADO;
+    else if (novoUpper === 'ÓBITO' || novoUpper === 'OBITO') canonical = AnimalCondicao.OBITO;
+    else if (novoUpper === 'SOLTURA') canonical = AnimalCondicao.SOLTURA;
+    else if (novoUpper === 'ALTA') canonical = AnimalCondicao.ALTA;
+
+    const dedupKey = `${l.animal_id}::${canonical}`;
+    if (outcomeDedup.has(dedupKey)) return;
+    outcomeDedup.add(dedupKey);
+
+    outcomes.push({
+      id: l.id,
+      animalId: l.animal_id,
+      animalNome: l.animals?.nome || 'Desconhecido',
+      animalEspecie: l.animals?.especie || '',
+      animalTemTutor: typeof l.animals?.tem_tutor === 'boolean' ? l.animals.tem_tutor : null,
+      statusAnterior: l.status_anterior || null,
+      statusNovo: canonical,
+      dataAlteracao: l.data_alteracao,
+      causaObito: l.animals?.causa_obito || undefined,
+      usuarioId: l.usuario_id || undefined,
+      source: 'status_log',
+    });
+  });
+
+  outcomes.sort((a, b) => {
+    const ka = toSpDateKey(a.dataAlteracao) || '';
+    const kb = toSpDateKey(b.dataAlteracao) || '';
+    return kb.localeCompare(ka);
+  });
+
+  // Ocupações de baias e classificação de Alta de Internação
+  const occupations: OfficialReportOccupationRow[] = occupationRows
+    .map((o: any) => {
+      const entryInPeriod = isDateInSpPeriod(o.entry_date, bounds.startDateStr, bounds.endDateStr);
+      const exitInPeriod = o.exit_date ? isDateInSpPeriod(o.exit_date, bounds.startDateStr, bounds.endDateStr) : false;
+      const justLower = String(o.justification || '').toLowerCase();
+      const condLower = String(o.animals?.condicao || '').toLowerCase();
+
+      const isTransferExit = justLower.includes('transfer') || justLower.includes('remanejamento');
+      const isTerminalExit =
+        justLower.includes('óbito') || justLower.includes('obito') ||
+        justLower.includes('soltura') || justLower.includes('adoção') || justLower.includes('adocao') ||
+        condLower === 'óbito' || condLower === 'obito' || condLower === 'soltura' || condLower === 'adotado';
+      const isHospitalDischarge = exitInPeriod && !isTransferExit && !isTerminalExit;
+
+      return {
+        id: o.id,
+        kennelId: o.kennel_id,
+        kennelName: o.kennels?.name || o.kennel_id,
+        kennelType: o.kennels?.type || undefined,
+        animalId: o.animal_id,
+        animalNome: o.animals?.nome || 'Desconhecido',
+        animalEspecie: o.animals?.especie || undefined,
+        animalTemTutor: typeof o.animals?.tem_tutor === 'boolean' ? o.animals.tem_tutor : undefined,
+        animalCondicao: o.animals?.condicao || undefined,
+        entryDate: o.entry_date,
+        exitDate: o.exit_date || undefined,
+        justification: o.justification || '',
+        entryInPeriod,
+        exitInPeriod,
+        isHospitalDischarge,
+      };
+    })
+    .filter((o: OfficialReportOccupationRow) => o.entryInPeriod || o.exitInPeriod);
+
+  // Notas transparentes sobre eventuais limitações dos dados históricos
+  const limitations: string[] = [];
+  if (outcomesMissingDate > 0) {
+    limitations.push(`${outcomesMissingDate} animal(is) em condição encerrada não possuem data específica de desfecho preenchida e não foram atribuídos artificialmente a um período.`);
+  }
+  const hasAnyHistoricalStatusLogs = statusLogRows.some((l: any) =>
+    ['Adotado', 'Óbito', 'Soltura', 'Alta'].includes(l.status_novo)
+  );
+  if (!hasAnyHistoricalStatusLogs) {
+    limitations.push('O histórico em status_logs para desfechos antigos está incompleto no servidor; adoções, óbitos e solturas são reconstruídos pelos campos oficiais de data em animals (data_adocao, data_obito, data_soltura), e altas de internação pelas saídas registradas em kennel_occupations (excluindo transferências e óbitos/solturas/adoções).');
+  }
+
+  return {
+    rescues,
+    records,
+    surgeries,
+    outcomes,
+    occupations,
+    usersById,
+    limitations,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
 
 /**
  * Consulta estritamente os metadados leves da ficha da clínica conveniada.

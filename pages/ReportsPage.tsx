@@ -1,215 +1,208 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { db } from '../services/db';
-import { isOccupationActive } from '../src/lib/supabaseQueries';
-import { AnimalCondicao, Especie, Porte, Sexo, AnimalJoined, ClinicalRecord, StatusLog, AgendamentoCirurgia, CirurgiaStatus } from '../types';
+import { AnimalCondicao, Especie, Porte, Sexo, CirurgiaStatus } from '../types';
+import {
+  fetchOfficialReportData,
+  OfficialReportData,
+} from '../src/lib/supabaseQueries';
+import {
+  ReportPeriodType,
+  computePeriodBounds,
+  formatSpDate,
+  formatSpDateTime,
+  getSpTodayParts,
+  getSpTodayStr,
+} from '../src/lib/dateUtils';
 import { 
-  FileText, Printer, Download, Calendar, Filter, Dog, Cat, Stethoscope, 
-  Heart, Skull, CheckCircle2, TrendingUp, BarChart2, UserCheck, RefreshCw, 
-  ShieldCheck, AlertCircle, MapPin, Building, Award, Clock, Eye, X, FileCheck, Scissors
+  FileText, Printer, Download, Calendar, Dog, Cat, Stethoscope, 
+  Heart, Skull, CheckCircle2, BarChart2, RefreshCw, 
+  AlertCircle, Eye, X, FileCheck, Scissors, Loader2, ChevronLeft, ChevronRight
 } from 'lucide-react';
-import { 
-  format, startOfWeek, endOfWeek, startOfMonth, endOfMonth, 
-  startOfYear, endOfYear, getWeek, parseISO, isWithinInterval, isValid 
-} from 'date-fns';
-import { ptBR } from 'date-fns/locale';
+import { format } from 'date-fns';
 
-type PeriodType = 'DIARIO' | 'SEMANAL' | 'MENSAL' | 'ANUAL' | 'PERSONALIZADO';
+type PeriodType = ReportPeriodType;
 type TabType = 'RESUMO' | 'ANIMAIS' | 'ATENDIMENTOS' | 'CIRURGIAS' | 'DESFECHOS' | 'ACOMODACOES';
 type ReportFormat = 'RESUMIDO' | 'ANALITICO';
 
+const ITEMS_PER_PAGE = 25;
+
+const cleanRecordSummaryText = (text?: string): string => {
+  if (!text) return '-';
+  const stripped = text.replace(/\[CURATIVO:[\s\S]*?\[\/CURATIVO\]/g, '').trim();
+  return stripped || '-';
+};
+
+const isCastrationProcedure = (tipoCirurgia?: string): boolean => {
+  const tipo = (tipoCirurgia || '').trim().toLowerCase();
+  if (!tipo) return false;
+  return tipo.includes('castra') || tipo.includes('osh') || tipo.includes('orquiectomia');
+};
+
+const isRealizedSurgeryStatus = (status?: string): boolean => {
+  const up = String(status || '').trim().toUpperCase();
+  return up === 'REALIZADA' || up === 'CONCLUIDA' || status === CirurgiaStatus.REALIZADA;
+};
+
+const isCanceledSurgeryStatus = (status?: string): boolean => {
+  const up = String(status || '').trim().toUpperCase();
+  return up === 'CANCELADA' || status === CirurgiaStatus.CANCELADA;
+};
+
+const isScheduledSurgeryStatus = (status?: string): boolean => {
+  const up = String(status || '').trim().toUpperCase();
+  return (
+    status === CirurgiaStatus.AGENDADA ||
+    status === CirurgiaStatus.EM_PREPARO ||
+    up === 'AGENDADA' ||
+    up === 'EM_PREPARO' ||
+    up === 'EM PRÉ-OPERATÓRIO'
+  );
+};
+
 const ReportsPage: React.FC = () => {
   const currentUser = db.getCurrentUser();
+  const initialTodayStr = useMemo(() => getSpTodayStr(), []);
+  const initialParts = useMemo(() => getSpTodayParts(), []);
   
-  // Estados para filtros de período
+  // Estados para filtros de período (inicializados em America/Sao_Paulo)
   const [periodType, setPeriodType] = useState<PeriodType>('MENSAL');
   const [reportFormat, setReportFormat] = useState<ReportFormat>('RESUMIDO');
-  const [selectedDate, setSelectedDate] = useState<string>(format(new Date(), 'yyyy-MM-dd'));
-  const [selectedMonth, setSelectedMonth] = useState<number>(new Date().getMonth());
-  const [selectedYear, setSelectedYear] = useState<number>(new Date().getFullYear());
-  const [customStartDate, setCustomStartDate] = useState<string>(format(startOfMonth(new Date()), 'yyyy-MM-dd'));
-  const [customEndDate, setCustomEndDate] = useState<string>(format(new Date(), 'yyyy-MM-dd'));
+  const [selectedDate, setSelectedDate] = useState<string>(initialTodayStr);
+  const [selectedMonth, setSelectedMonth] = useState<number>(initialParts.month);
+  const [selectedYear, setSelectedYear] = useState<number>(initialParts.year);
+  const [customStartDate, setCustomStartDate] = useState<string>(
+    `${initialParts.year}-${String(initialParts.month + 1).padStart(2, '0')}-01`
+  );
+  const [customEndDate, setCustomEndDate] = useState<string>(initialTodayStr);
 
   // Filtros adicionais de dados
   const [filterEspecie, setFilterEspecie] = useState<string>('TODOS');
   const [filterOrigem, setFilterOrigem] = useState<string>('TODOS'); // TODOS, INTERNO, EXTERNO
 
-  // Aba ativa na pré-visualização do relatório
+  // Aba ativa e paginação das tabelas detalhadas
   const [activeTab, setActiveTab] = useState<TabType>('RESUMO');
+  const [tablePage, setTablePage] = useState<number>(1);
 
   // Estado para Modal de Pré-visualização de Impressão Completa
   const [showPrintModal, setShowPrintModal] = useState<boolean>(false);
 
-  // Carregar dados gerais do DB
-  const allAnimals = useMemo(() => db.getAnimalsJoined(), []);
-  const allRecords = useMemo(() => db.getRecords(), []);
-  const allCirurgias = useMemo(() => db.getCirurgias(), []);
-  const allStatusLogs = useMemo(() => db.getStatusLogs(), []);
-  const allOccupations = useMemo(() => db.getOccupations(), []);
-  const allKennels = useMemo(() => db.getKennels(), []);
-  const allUsers = useMemo(() => db.getUsers(), []);
+  // Estado dos dados oficiais consultados diretamente no Supabase
+  const [reportData, setReportData] = useState<OfficialReportData | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const periodCacheRef = useRef<Map<string, OfficialReportData>>(new Map());
+  const activeRequestIdRef = useRef<number>(0);
 
-  // Calcular o intervalo de datas do período selecionado
-  const { dateRangeStart, dateRangeEnd, periodDescription, periodBadge } = useMemo(() => {
-    let start: Date;
-    let end: Date;
-    let desc = '';
-    let badge = '';
-
-    const refDate = selectedDate ? parseISO(selectedDate) : new Date();
-    const validRef = isValid(refDate) ? refDate : new Date();
-
-    if (periodType === 'DIARIO') {
-      start = new Date(validRef.getFullYear(), validRef.getMonth(), validRef.getDate(), 0, 0, 0, 0);
-      end = new Date(validRef.getFullYear(), validRef.getMonth(), validRef.getDate(), 23, 59, 59, 999);
-      desc = `Relatório Diário - ${format(start, "dd 'de' MMMM 'de' yyyy", { locale: ptBR })}`;
-      badge = `Diário (${format(start, 'dd/MM/yyyy')})`;
-    } else if (periodType === 'SEMANAL') {
-      start = startOfWeek(validRef, { weekStartsOn: 1 });
-      end = endOfWeek(validRef, { weekStartsOn: 1 });
-      const weekNum = getWeek(validRef, { weekStartsOn: 1 });
-      desc = `Relatório Semanal (Semana ${weekNum}) - De ${format(start, 'dd/MM/yyyy')} a ${format(end, 'dd/MM/yyyy')}`;
-      badge = `Semana ${weekNum} (${format(start, 'dd/MM')} a ${format(end, 'dd/MM')})`;
-    } else if (periodType === 'MENSAL') {
-      const firstDay = new Date(selectedYear, selectedMonth, 1);
-      start = startOfMonth(firstDay);
-      end = endOfMonth(firstDay);
-      const monthName = format(firstDay, 'MMMM', { locale: ptBR });
-      desc = `Relatório Mensal - ${monthName.charAt(0).toUpperCase() + monthName.slice(1)} de ${selectedYear}`;
-      badge = `${monthName.charAt(0).toUpperCase() + monthName.slice(1)}/${selectedYear}`;
-    } else if (periodType === 'ANUAL') {
-      const firstDay = new Date(selectedYear, 0, 1);
-      start = startOfYear(firstDay);
-      end = endOfYear(firstDay);
-      desc = `Relatório Anual - Exercício de ${selectedYear}`;
-      badge = `Ano ${selectedYear}`;
-    } else {
-      // PERSONALIZADO
-      const s = customStartDate ? parseISO(customStartDate) : new Date();
-      const e = customEndDate ? parseISO(customEndDate) : new Date();
-      start = new Date(s.getFullYear(), s.getMonth(), s.getDate(), 0, 0, 0, 0);
-      end = new Date(e.getFullYear(), e.getMonth(), e.getDate(), 23, 59, 59, 999);
-      desc = `Relatório Personalizado - De ${format(start, 'dd/MM/yyyy')} a ${format(end, 'dd/MM/yyyy')}`;
-      badge = `Personalizado (${format(start, 'dd/MM/yy')} - ${format(end, 'dd/MM/yy')})`;
-    }
-
-    return {
-      dateRangeStart: start,
-      dateRangeEnd: end,
-      periodDescription: desc,
-      periodBadge: badge
-    };
+  // Calcular o intervalo de datas do período selecionado em America/Sao_Paulo
+  const periodBounds = useMemo(() => {
+    return computePeriodBounds({
+      periodType,
+      selectedDate,
+      selectedMonth,
+      selectedYear,
+      customStartDate,
+      customEndDate,
+    });
   }, [periodType, selectedDate, selectedMonth, selectedYear, customStartDate, customEndDate]);
 
-  // Filtrar Animais Cadastrados/Resgatados no período
-  const filteredAnimals = useMemo(() => {
-    return allAnimals.filter(animal => {
-      // Data de resgate ou cadastro
-      const dateStr = animal.dataResgate || animal.dataCadastro;
-      if (!dateStr) return false;
-      const animalDate = new Date(dateStr);
-      if (!isValid(animalDate)) return false;
+  const { periodDescription, periodBadge } = periodBounds;
 
-      const inPeriod = animalDate >= dateRangeStart && animalDate <= dateRangeEnd;
-      if (!inPeriod) return false;
+  const loadOfficialData = useCallback(async (forceRefresh = false) => {
+    const cacheKey = `${periodBounds.startDateStr}__${periodBounds.endDateStr}`;
+    if (!forceRefresh && periodCacheRef.current.has(cacheKey)) {
+      setReportData(periodCacheRef.current.get(cacheKey)!);
+      setLoadError(null);
+      setIsLoading(false);
+      return;
+    }
 
-      // Filtro de Espécie
-      if (filterEspecie !== 'TODOS' && animal.especie !== filterEspecie) return false;
+    const reqId = ++activeRequestIdRef.current;
+    setIsLoading(true);
+    setLoadError(null);
 
-      // Filtro de Origem (Interno sem tutor vs Externo com tutor)
-      if (filterOrigem === 'INTERNO' && animal.temTutor) return false;
-      if (filterOrigem === 'EXTERNO' && !animal.temTutor) return false;
+    try {
+      const data = await fetchOfficialReportData(periodBounds);
+      if (activeRequestIdRef.current !== reqId) return;
+      periodCacheRef.current.set(cacheKey, data);
+      setReportData(data);
+    } catch (err: any) {
+      if (activeRequestIdRef.current !== reqId) return;
+      console.error('[ReportsPage] Erro ao carregar dados oficiais do Supabase:', err);
+      setLoadError(err?.message || 'Não foi possível consultar a base oficial no Supabase.');
+    } finally {
+      if (activeRequestIdRef.current === reqId) {
+        setIsLoading(false);
+      }
+    }
+  }, [periodBounds]);
 
-      return true;
-    });
-  }, [allAnimals, dateRangeStart, dateRangeEnd, filterEspecie, filterOrigem]);
+  useEffect(() => {
+    loadOfficialData(false);
+  }, [loadOfficialData]);
+
+  // Reinicia paginação ao trocar aba, período ou filtros
+  useEffect(() => {
+    setTablePage(1);
+  }, [activeTab, periodBounds.startDateStr, periodBounds.endDateStr, filterEspecie, filterOrigem, reportFormat]);
+
+  const usersById = reportData?.usersById || {};
 
   // Animais Acolhidos / Resgatados no Centro (apenas animais sem tutor / internos)
-  // Conforme diretriz institucional: acolhimento computa exclusivamente resgates e entradas de animais sem tutor sob custódia
   const acolhidosAnimals = useMemo(() => {
-    return filteredAnimals.filter(animal => !animal.temTutor);
-  }, [filteredAnimals]);
+    const list = reportData?.rescues || [];
+    if (filterOrigem === 'EXTERNO') return [];
+    return list.filter(animal => {
+      if (filterEspecie !== 'TODOS' && animal.especie !== filterEspecie) return false;
+      return true;
+    });
+  }, [reportData, filterEspecie, filterOrigem]);
 
-  // Filtrar Atendimentos Veterinários no período
+  // Filtrar Atendimentos Veterinários finalizados no período
   const filteredRecords = useMemo(() => {
-    return allRecords.filter(rec => {
-      if (rec.inativo) return false;
-      const recDate = new Date(rec.dataAtendimento);
-      if (!isValid(recDate)) return false;
-
-      const inPeriod = recDate >= dateRangeStart && recDate <= dateRangeEnd;
-      if (!inPeriod) return false;
-
-      // Join com o animal para aplicar filtros de espécie/origem
-      const animal = allAnimals.find(a => a.id === rec.animalId);
-      if (filterEspecie !== 'TODOS' && animal?.especie !== filterEspecie) return false;
-      if (filterOrigem === 'INTERNO' && animal?.temTutor) return false;
-      if (filterOrigem === 'EXTERNO' && !animal?.temTutor) return false;
-
+    const list = reportData?.records || [];
+    return list.filter(rec => {
+      if (filterEspecie !== 'TODOS' && rec.animal?.especie !== filterEspecie) return false;
+      if (filterOrigem === 'INTERNO' && (!rec.animal || rec.animal.temTutor)) return false;
+      if (filterOrigem === 'EXTERNO' && (!rec.animal || !rec.animal.temTutor)) return false;
       return true;
-    }).sort((a, b) => new Date(b.dataAtendimento).getTime() - new Date(a.dataAtendimento).getTime());
-  }, [allRecords, allAnimals, dateRangeStart, dateRangeEnd, filterEspecie, filterOrigem]);
+    });
+  }, [reportData, filterEspecie, filterOrigem]);
 
-  // Filtrar Mudanças de Status (Desfechos: Adoções, Solturas, Óbitos) no período
-  const filteredStatusLogs = useMemo(() => {
-    return allStatusLogs.filter(log => {
-      const logDate = new Date(log.dataAlteracao);
-      if (!isValid(logDate)) return false;
-
-      const inPeriod = logDate >= dateRangeStart && logDate <= dateRangeEnd;
-      if (!inPeriod) return false;
-
-      const animal = allAnimals.find(a => a.id === log.animalId);
-      if (filterEspecie !== 'TODOS' && animal?.especie !== filterEspecie) return false;
-      if (filterOrigem === 'INTERNO' && animal?.temTutor) return false;
-      if (filterOrigem === 'EXTERNO' && !animal?.temTutor) return false;
-
+  // Filtrar Desfechos Oficiais (Adoções, Solturas, Óbitos) no período
+  const filteredOutcomes = useMemo(() => {
+    const list = reportData?.outcomes || [];
+    return list.filter(item => {
+      if (filterEspecie !== 'TODOS' && item.animalEspecie !== filterEspecie) return false;
+      if (filterOrigem === 'INTERNO' && item.animalTemTutor !== false) return false;
+      if (filterOrigem === 'EXTERNO' && item.animalTemTutor !== true) return false;
       return true;
-    }).sort((a, b) => new Date(b.dataAlteracao).getTime() - new Date(a.dataAlteracao).getTime());
-  }, [allStatusLogs, allAnimals, dateRangeStart, dateRangeEnd, filterEspecie, filterOrigem]);
+    });
+  }, [reportData, filterEspecie, filterOrigem]);
 
   // Filtrar Acomodações/Ocupações de Baias ocorridas no período
   const filteredOccupations = useMemo(() => {
-    return allOccupations.filter(occ => {
-      const entryD = new Date(occ.entryDate);
-      const exitD = occ.exitDate ? new Date(occ.exitDate) : null;
-
-      const entryInPeriod = entryD >= dateRangeStart && entryD <= dateRangeEnd;
-      const exitInPeriod = exitD ? (exitD >= dateRangeStart && exitD <= dateRangeEnd) : false;
-
-      if (!entryInPeriod && !exitInPeriod) return false;
-
-      const animal = allAnimals.find(a => a.id === occ.animalId);
-      if (filterEspecie !== 'TODOS' && animal?.especie !== filterEspecie) return false;
-      if (filterOrigem === 'INTERNO' && animal?.temTutor) return false;
-      if (filterOrigem === 'EXTERNO' && !animal?.temTutor) return false;
-
+    const list = reportData?.occupations || [];
+    return list.filter(occ => {
+      if (filterEspecie !== 'TODOS' && occ.animalEspecie !== filterEspecie) return false;
+      if (filterOrigem === 'INTERNO' && occ.animalTemTutor !== false) return false;
+      if (filterOrigem === 'EXTERNO' && occ.animalTemTutor !== true) return false;
       return true;
-    }).sort((a, b) => new Date(b.entryDate).getTime() - new Date(a.entryDate).getTime());
-  }, [allOccupations, allAnimals, dateRangeStart, dateRangeEnd, filterEspecie, filterOrigem]);
+    });
+  }, [reportData, filterEspecie, filterOrigem]);
 
   // Filtrar Cirurgias e Agendamentos no período
   const filteredCirurgias = useMemo(() => {
-    return allCirurgias.filter(cirurgia => {
-      const dateStr = cirurgia.dataRealizacao || cirurgia.dataAgendada || cirurgia.dataCadastro;
-      if (!dateStr) return false;
-      const cDate = new Date(dateStr);
-      if (!isValid(cDate)) return false;
-
-      const inPeriod = cDate >= dateRangeStart && cDate <= dateRangeEnd;
-      if (!inPeriod) return false;
-
-      const animal = allAnimals.find(a => a.id === cirurgia.animalId);
-      if (filterEspecie !== 'TODOS' && animal?.especie !== filterEspecie) return false;
-      if (filterOrigem === 'INTERNO' && animal?.temTutor) return false;
-      if (filterOrigem === 'EXTERNO' && !animal?.temTutor) return false;
-
+    const list = reportData?.surgeries || [];
+    return list.filter(cirurgia => {
+      if (filterEspecie !== 'TODOS' && cirurgia.animal?.especie !== filterEspecie) return false;
+      if (filterOrigem === 'INTERNO' && (!cirurgia.animal || cirurgia.animal.temTutor)) return false;
+      if (filterOrigem === 'EXTERNO' && (!cirurgia.animal || !cirurgia.animal.temTutor)) return false;
       return true;
-    }).sort((a, b) => new Date(b.dataRealizacao || b.dataAgendada).getTime() - new Date(a.dataRealizacao || a.dataAgendada).getTime());
-  }, [allCirurgias, allAnimals, dateRangeStart, dateRangeEnd, filterEspecie, filterOrigem]);
+    });
+  }, [reportData, filterEspecie, filterOrigem]);
 
-  // Métricas Consolidadas do Relatório
+  // Métricas Consolidadas do Relatório (100% baseadas na consulta oficial do Supabase)
   const metrics = useMemo(() => {
-    // Acolhimento contabiliza apenas animais resgatados/entrados sem tutor (internos)
     const totalEntradas = acolhidosAnimals.length;
     const caesEntradas = acolhidosAnimals.filter(a => a.especie === Especie.CAO).length;
     const gatosEntradas = acolhidosAnimals.filter(a => a.especie === Especie.GATO).length;
@@ -218,57 +211,37 @@ const ReportsPage: React.FC = () => {
     const samuvetResgates = acolhidosAnimals.filter(a => a.resgateSamuvet).length;
 
     const totalAtendimentos = filteredRecords.length;
-    const atendimentosInternos = filteredRecords.filter(r => {
-      const a = allAnimals.find(an => an.id === r.animalId);
-      return !a?.temTutor;
-    }).length;
-    const atendimentosExternos = filteredRecords.filter(r => {
-      const a = allAnimals.find(an => an.id === r.animalId);
-      return !!a?.temTutor;
-    }).length;
+    const animaisUnicosAtendidos = new Set(filteredRecords.map(r => r.animalId)).size;
+    // Regra estrita: apenas registros com animal vinculado são classificados; registros órfãos ficam em atendimentosSemVinculo
+    const atendimentosInternos = filteredRecords.filter(r => r.animal && !r.animal.temTutor).length;
+    const atendimentosExternos = filteredRecords.filter(r => r.animal && r.animal.temTutor).length;
+    const atendimentosSemVinculo = filteredRecords.filter(r => !r.animal).length;
+    const atendimentosInstitucionais = filteredRecords.filter(
+      r => r.animal?.solicitanteTipo === 'ONG' || r.animal?.solicitanteTipo === 'ORGAO_PUBLICO'
+    ).length;
 
-    // Métricas de Cirurgias e Castrações
-    const cirurgiasRealizadas = filteredCirurgias.filter(c => 
-      c.status === CirurgiaStatus.REALIZADA || 
-      (c.status as string) === 'Realizada' || 
-      (c.status as string) === 'CONCLUIDA' || 
-      (c.status as string) === 'REALIZADA'
-    );
-    const castracoesRealizadas = cirurgiasRealizadas.filter(c => {
-      const tipo = (c.tipoCirurgia || '').toLowerCase();
-      return tipo.includes('castra') || tipo.includes('osh') || tipo.includes('orquiectomia') || !c.tipoCirurgia;
-    });
+    // Métricas de Cirurgias e Castrações (somente status realizada; sem classificar vazio como castração)
+    const cirurgiasRealizadas = filteredCirurgias.filter(c => isRealizedSurgeryStatus(c.status));
+    const cirurgiasAgendadasList = filteredCirurgias.filter(c => isScheduledSurgeryStatus(c.status));
+    const cirurgiasCanceladasList = filteredCirurgias.filter(c => isCanceledSurgeryStatus(c.status));
 
+    const castracoesRealizadas = cirurgiasRealizadas.filter(c => isCastrationProcedure(c.tipoCirurgia));
     const totalCastracoesRealizadas = castracoesRealizadas.length;
-    const castracoesCaes = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return a?.especie === Especie.CAO;
-    }).length;
-    const castracoesGatos = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return a?.especie === Especie.GATO;
-    }).length;
-    const castracoesInternos = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return !a?.temTutor;
-    }).length;
-    const castracoesExternos = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return !!a?.temTutor;
-    }).length;
+    const castracoesCaes = castracoesRealizadas.filter(c => c.animal?.especie === Especie.CAO).length;
+    const castracoesGatos = castracoesRealizadas.filter(c => c.animal?.especie === Especie.GATO).length;
+    const castracoesInternos = castracoesRealizadas.filter(c => c.animal && !c.animal.temTutor).length;
+    const castracoesExternos = castracoesRealizadas.filter(c => c.animal && c.animal.temTutor).length;
 
-    // Desfechos do período
-    const adocoesNoPeriodo = filteredStatusLogs.filter(l => l.statusNovo === AnimalCondicao.ADOTADO).length;
-    const solturasNoPeriodo = filteredStatusLogs.filter(l => l.statusNovo === AnimalCondicao.SOLTURA).length;
-    const obitosLogs = filteredStatusLogs.filter(l => l.statusNovo === AnimalCondicao.OBITO);
+    // Desfechos do período (fonte oficial animals + status_logs)
+    const adocoesNoPeriodo = filteredOutcomes.filter(l => l.statusNovo === AnimalCondicao.ADOTADO).length;
+    const solturasNoPeriodo = filteredOutcomes.filter(l => l.statusNovo === AnimalCondicao.SOLTURA).length;
+    const obitosLogs = filteredOutcomes.filter(l => l.statusNovo === AnimalCondicao.OBITO);
     const obitosNoPeriodo = obitosLogs.length;
 
     let obitosNaturalNoPeriodo = 0;
     let obitosEutanasiaNoPeriodo = 0;
-
     obitosLogs.forEach(l => {
-      const a = allAnimals.find(an => an.id === l.animalId);
-      const causa = (a?.causaObito || '').toLowerCase();
+      const causa = (l.causaObito || '').toLowerCase();
       if (causa.includes('eutaná') || causa.includes('eutana')) {
         obitosEutanasiaNoPeriodo++;
       } else {
@@ -276,9 +249,14 @@ const ReportsPage: React.FC = () => {
       }
     });
 
-    const altasNoPeriodo = filteredStatusLogs.filter(l => l.statusNovo === AnimalCondicao.ALTA).length;
+    // Separação clara de Altas:
+    // A. Alta clínica (conclusão de atendimento ambulatorial: status_resultante 'Atendido' ou 'Alta')
+    const altasClinicasNoPeriodo = filteredRecords.filter(
+      r => r.statusResultante === AnimalCondicao.ATENDIDO || r.statusResultante === AnimalCondicao.ALTA
+    ).length;
+    // B. Alta de internação (saída efetiva de acomodação/baia excluindo transferências e óbitos/solturas/adoções)
+    const altasInternacaoNoPeriodo = filteredOccupations.filter(o => o.isHospitalDischarge).length;
 
-    // Métricas por Porte dos Animais Acolhidos no período (apenas sem tutor)
     const portePequeno = acolhidosAnimals.filter(a => a.porte === Porte.PEQUENO).length;
     const porteMedio = acolhidosAnimals.filter(a => a.porte === Porte.MEDIO).length;
     const porteGrande = acolhidosAnimals.filter(a => a.porte === Porte.GRANDE).length;
@@ -291,31 +269,35 @@ const ReportsPage: React.FC = () => {
       externosEntradas,
       samuvetResgates,
       totalAtendimentos,
+      animaisUnicosAtendidos,
       atendimentosInternos,
       atendimentosExternos,
+      atendimentosSemVinculo,
+      atendimentosInstitucionais,
       totalCastracoesRealizadas,
       castracoesCaes,
       castracoesGatos,
       castracoesInternos,
       castracoesExternos,
       totalCirurgiasRealizadas: cirurgiasRealizadas.length,
-      cirurgiasAgendadas: filteredCirurgias.filter(c => c.status === CirurgiaStatus.AGENDADA || c.status === CirurgiaStatus.EM_PREPARO).length,
+      cirurgiasAgendadas: cirurgiasAgendadasList.length,
+      cirurgiasCanceladas: cirurgiasCanceladasList.length,
       adocoesNoPeriodo,
       solturasNoPeriodo,
       obitosNoPeriodo,
       obitosNaturalNoPeriodo,
       obitosEutanasiaNoPeriodo,
-      altasNoPeriodo,
+      altasClinicasNoPeriodo,
+      altasInternacaoNoPeriodo,
       portePequeno,
       porteMedio,
       porteGrande,
-      taxaSucessoSaidas: totalEntradas > 0 ? Math.round(((adocoesNoPeriodo + solturasNoPeriodo + altasNoPeriodo) / totalEntradas) * 100) : 0
+      taxaSucessoSaidas: totalEntradas > 0 ? Math.round(((adocoesNoPeriodo + solturasNoPeriodo + altasInternacaoNoPeriodo) / totalEntradas) * 100) : 0
     };
-  }, [acolhidosAnimals, filteredRecords, filteredStatusLogs, filteredCirurgias, allAnimals]);
+  }, [acolhidosAnimals, filteredRecords, filteredOutcomes, filteredOccupations, filteredCirurgias]);
 
   // Quantitativo Consolidado de Serviços Prestados no Período
   const serviceCounts = useMemo(() => {
-    // 1. Resgates e Acolhimento: computa estritamente animais acolhidos/resgatados sem tutor
     const totalResgates = acolhidosAnimals.length;
     const caesResgatados = acolhidosAnimals.filter(a => a.especie === Especie.CAO).length;
     const gatosResgatados = acolhidosAnimals.filter(a => a.especie === Especie.GATO).length;
@@ -329,63 +311,30 @@ const ReportsPage: React.FC = () => {
     const porteGrande = acolhidosAnimals.filter(a => a.porte === Porte.GRANDE).length;
 
     const totalAtendimentos = filteredRecords.length;
-    const atendimentosInternos = filteredRecords.filter(r => {
-      const a = allAnimals.find(an => an.id === r.animalId);
-      return !a?.temTutor;
-    }).length;
-    const atendimentosExternos = filteredRecords.filter(r => {
-      const a = allAnimals.find(an => an.id === r.animalId);
-      return !!a?.temTutor;
-    }).length;
+    const animaisUnicosAtendidos = new Set(filteredRecords.map(r => r.animalId)).size;
+    const atendimentosInternos = filteredRecords.filter(r => r.animal && !r.animal.temTutor).length;
+    const atendimentosExternos = filteredRecords.filter(r => r.animal && r.animal.temTutor).length;
+    const atendimentosSemVinculo = filteredRecords.filter(r => !r.animal).length;
+    const atendimentosInstitucionais = filteredRecords.filter(
+      r => r.animal?.solicitanteTipo === 'ONG' || r.animal?.solicitanteTipo === 'ORGAO_PUBLICO'
+    ).length;
 
-    // Métricas de Cirurgias e Castrações Realizadas
-    const cirurgiasRealizadas = filteredCirurgias.filter(c => 
-      c.status === CirurgiaStatus.REALIZADA || 
-      (c.status as string) === 'Realizada' || 
-      (c.status as string) === 'CONCLUIDA' || 
-      (c.status as string) === 'REALIZADA'
-    );
-    const castracoesRealizadas = cirurgiasRealizadas.filter(c => {
-      const tipo = (c.tipoCirurgia || '').toLowerCase();
-      return tipo.includes('castra') || tipo.includes('osh') || tipo.includes('orquiectomia') || !c.tipoCirurgia;
-    });
+    const cirurgiasRealizadas = filteredCirurgias.filter(c => isRealizedSurgeryStatus(c.status));
+    const cirurgiasAgendadas = filteredCirurgias.filter(c => isScheduledSurgeryStatus(c.status)).length;
+    const cirurgiasCanceladas = filteredCirurgias.filter(c => isCanceledSurgeryStatus(c.status)).length;
+    const castracoesRealizadas = cirurgiasRealizadas.filter(c => isCastrationProcedure(c.tipoCirurgia));
 
     const totalCastracoesRealizadas = castracoesRealizadas.length;
-    const castracoesCaes = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return a?.especie === Especie.CAO;
-    }).length;
-    const castracoesGatos = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return a?.especie === Especie.GATO;
-    }).length;
-    const castracoesMachos = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return a?.sexo === Sexo.MACHO;
-    }).length;
-    const castracoesFemeas = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return a?.sexo === Sexo.FEMEA;
-    }).length;
-    const castracoesInternos = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return !a?.temTutor;
-    }).length;
-    const castracoesExternos = castracoesRealizadas.filter(c => {
-      const a = allAnimals.find(an => an.id === c.animalId);
-      return !!a?.temTutor;
-    }).length;
+    const castracoesCaes = castracoesRealizadas.filter(c => c.animal?.especie === Especie.CAO).length;
+    const castracoesGatos = castracoesRealizadas.filter(c => c.animal?.especie === Especie.GATO).length;
+    const castracoesMachos = castracoesRealizadas.filter(c => c.animal?.sexo === Sexo.MACHO).length;
+    const castracoesFemeas = castracoesRealizadas.filter(c => c.animal?.sexo === Sexo.FEMEA).length;
+    const castracoesInternos = castracoesRealizadas.filter(c => c.animal && !c.animal.temTutor).length;
+    const castracoesExternos = castracoesRealizadas.filter(c => c.animal && c.animal.temTutor).length;
 
     const outrasCirurgiasRealizadas = cirurgiasRealizadas.length - totalCastracoesRealizadas;
     const totalCirurgiasRealizadas = cirurgiasRealizadas.length;
-    const cirurgiasAgendadas = filteredCirurgias.filter(c => 
-      c.status === CirurgiaStatus.AGENDADA || 
-      c.status === CirurgiaStatus.EM_PREPARO || 
-      (c.status as string) === 'Agendada' || 
-      (c.status as string) === 'AGENDADA'
-    ).length;
 
-    // Contagem de cada suspeita/diagnóstico preenchido por atendimento (não por animal)
     const diagnosticoCounts: Record<string, number> = {
       'Tumores': 0,
       'Traumas': 0,
@@ -400,7 +349,7 @@ const ReportsPage: React.FC = () => {
     };
 
     filteredRecords.forEach(r => {
-      const diag = (r.diagnosticoClinico || r.diagnosticoProcedimentos || '').trim();
+      const diag = (r.diagnosticoClinico || '').trim();
       if (!diag) {
         diagnosticoCounts['Não Informado']++;
         return;
@@ -428,18 +377,20 @@ const ReportsPage: React.FC = () => {
       }
     });
 
-    const adocoes = filteredStatusLogs.filter(l => l.statusNovo === AnimalCondicao.ADOTADO).length;
-    const solturas = filteredStatusLogs.filter(l => l.statusNovo === AnimalCondicao.SOLTURA).length;
-    const altas = filteredStatusLogs.filter(l => l.statusNovo === AnimalCondicao.ALTA).length;
-    const obitosLogs = filteredStatusLogs.filter(l => l.statusNovo === AnimalCondicao.OBITO);
+    const adocoes = filteredOutcomes.filter(l => l.statusNovo === AnimalCondicao.ADOTADO).length;
+    const solturas = filteredOutcomes.filter(l => l.statusNovo === AnimalCondicao.SOLTURA).length;
+    const altasClinicas = filteredRecords.filter(
+      r => r.statusResultante === AnimalCondicao.ATENDIDO || r.statusResultante === AnimalCondicao.ALTA
+    ).length;
+    const altasInternacao = filteredOccupations.filter(o => o.isHospitalDischarge).length;
+    const obitosLogs = filteredOutcomes.filter(l => l.statusNovo === AnimalCondicao.OBITO);
     const obitos = obitosLogs.length;
 
     let obitosNatural = 0;
     let obitosEutanasia = 0;
 
     obitosLogs.forEach(l => {
-      const a = allAnimals.find(an => an.id === l.animalId);
-      const causa = (a?.causaObito || '').toLowerCase();
+      const causa = (l.causaObito || '').toLowerCase();
       if (causa.includes('eutaná') || causa.includes('eutana')) {
         obitosEutanasia++;
       } else {
@@ -447,11 +398,13 @@ const ReportsPage: React.FC = () => {
       }
     });
 
-    const totalDesfechos = adocoes + solturas + altas + obitos;
+    const totalDesfechos = adocoes + solturas + obitos;
 
     const totalAcomodacoes = filteredOccupations.length;
-    const acomodacoesLiberadas = filteredOccupations.filter(o => !isOccupationActive(o)).length;
-    const acomodacoesAtivas = filteredOccupations.filter(o => isOccupationActive(o)).length;
+    const novasInternacoes = filteredOccupations.filter(o => o.entryInPeriod).length;
+    const animaisUnicosInternados = new Set(filteredOccupations.map(o => o.animalId)).size;
+    const acomodacoesLiberadas = filteredOccupations.filter(o => o.exitInPeriod).length;
+    const acomodacoesAtivas = filteredOccupations.filter(o => !o.exitDate).length;
 
     return {
       totalResgates,
@@ -465,8 +418,11 @@ const ReportsPage: React.FC = () => {
       porteMedio,
       porteGrande,
       totalAtendimentos,
+      animaisUnicosAtendidos,
       atendimentosInternos,
       atendimentosExternos,
+      atendimentosSemVinculo,
+      atendimentosInstitucionais,
       totalCastracoesRealizadas,
       castracoesCaes,
       castracoesGatos,
@@ -477,23 +433,27 @@ const ReportsPage: React.FC = () => {
       outrasCirurgiasRealizadas,
       totalCirurgiasRealizadas,
       cirurgiasAgendadas,
+      cirurgiasCanceladas,
       diagnosticoCounts,
       adocoes,
       solturas,
-      altas,
+      altasClinicas,
+      altasInternacao,
       obitos,
       obitosNatural,
       obitosEutanasia,
       totalDesfechos,
       totalAcomodacoes,
+      novasInternacoes,
+      animaisUnicosInternados,
       acomodacoesLiberadas,
       acomodacoesAtivas
     };
-  }, [acolhidosAnimals, filteredRecords, filteredStatusLogs, filteredOccupations, filteredCirurgias, allAnimals]);
+  }, [acolhidosAnimals, filteredRecords, filteredOutcomes, filteredOccupations, filteredCirurgias]);
 
   // Gerar HTML limpo para janela de impressão popup
   const getPrintHTML = () => {
-    const currentDate = format(new Date(), "dd/MM/yyyy 'às' HH:mm");
+    const currentDate = formatSpDateTime(new Date());
     const isResumido = reportFormat === 'RESUMIDO';
 
     const animalsRows = acolhidosAnimals.map(a => `
@@ -501,64 +461,62 @@ const ReportsPage: React.FC = () => {
         <td><strong>${a.nome}</strong> ${a.resgateSamuvet ? '<span style="background:#fef3c7;color:#92400e;padding:1px 4px;font-size:9px;border-radius:2px;">SAMUVET</span>' : ''}<br><span style="color:#64748b;font-size:10px;">${a.raca || 'SRD'}</span></td>
         <td>${a.especie} • ${a.porte} • ${a.sexo}</td>
         <td>${a.temTutor ? 'Com Tutor (Externo)' : 'Sem Tutor (Interno)'}</td>
-        <td>${a.dataResgate ? format(new Date(a.dataResgate), 'dd/MM/yyyy') : '-'}</td>
-        <td>${a.solicitante?.nomeCompleto || 'Direto'}</td>
+        <td>${formatSpDate(a.dataResgate)}</td>
+        <td>${a.solicitanteNome || 'Direto'}</td>
         <td><strong>${a.condicao}</strong></td>
       </tr>
     `).join('');
 
-    const recordsRows = filteredRecords.map(r => {
-      const animal = allAnimals.find(a => a.id === r.animalId);
-      return `
-        <tr>
-          <td>${format(new Date(r.dataAtendimento), 'dd/MM/yyyy HH:mm')}</td>
-          <td><strong>${animal?.nome || 'Desconhecido'}</strong></td>
-          <td>${r.procedimentoOuAnamnese || '-'}</td>
-          <td>${r.diagnosticoClinico || r.diagnosticoProcedimentos || '-'}</td>
-          <td><strong>${r.recommendedCondicao || '-'}</strong></td>
-        </tr>
-      `;
-    }).join('');
+    const recordsRows = filteredRecords.map(r => `
+      <tr>
+        <td>${formatSpDateTime(r.dataAtendimento)}</td>
+        <td><strong>${r.animal?.nome || 'Sem vínculo'}</strong></td>
+        <td>${cleanRecordSummaryText(r.tratamentoAmbulatorial || r.observacoesGerais)}</td>
+        <td>${r.diagnosticoClinico || '-'}</td>
+        <td><strong>${r.statusResultante || '-'}</strong></td>
+      </tr>
+    `).join('');
 
-    const logsRows = filteredStatusLogs.map(l => {
-      const animal = allAnimals.find(a => a.id === l.animalId);
-      const user = allUsers.find(u => u.id === l.usuarioId);
+    const logsRows = filteredOutcomes.map(l => {
+      const user = l.usuarioId ? usersById[l.usuarioId] : undefined;
       return `
         <tr>
-          <td>${format(new Date(l.dataAlteracao), 'dd/MM/yyyy HH:mm')}</td>
-          <td><strong>${animal?.nome || 'Desconhecido'}</strong></td>
-          <td>${l.statusAnterior || 'Início'}</td>
+          <td>${formatSpDateTime(l.dataAlteracao)}</td>
+          <td><strong>${l.animalNome}</strong></td>
+          <td>${l.statusAnterior || '-'}</td>
           <td><strong>${l.statusNovo}</strong></td>
-          <td>${user?.name || 'Sistema'}</td>
+          <td>${user?.name || (l.source === 'animal_outcome' ? 'Registro Oficial do Animal' : 'Sistema')}</td>
         </tr>
       `;
     }).join('');
 
-    const occRows = filteredOccupations.map(o => {
-      const animal = allAnimals.find(a => a.id === o.animalId);
-      const kennel = allKennels.find(k => k.id === o.kennelId);
-      return `
-        <tr>
-          <td><strong>${kennel?.name || o.kennelId}</strong></td>
-          <td>${animal?.nome || 'Desconhecido'}</td>
-          <td>${format(new Date(o.entryDate), 'dd/MM/yyyy HH:mm')}</td>
-          <td>${!isOccupationActive(o) && o.exitDate ? format(new Date(o.exitDate), 'dd/MM/yyyy HH:mm') : 'Ocupado Atualmente'}</td>
-          <td>${o.justification || '-'}</td>
-        </tr>
-      `;
-    }).join('');
+    const occRows = filteredOccupations.map(o => `
+      <tr>
+        <td><strong>${o.kennelName}</strong></td>
+        <td>${o.animalNome}</td>
+        <td>${formatSpDateTime(o.entryDate)}</td>
+        <td>${o.exitDate ? formatSpDateTime(o.exitDate) : 'Ocupado Atualmente'}</td>
+        <td>${o.justification || '-'}</td>
+      </tr>
+    `).join('');
 
     const cirurgiasRows = filteredCirurgias.map(c => {
-      const animal = allAnimals.find(a => a.id === c.animalId);
-      const dataStr = c.dataRealizacao || c.dataAgendada;
+      const isRealized = isRealizedSurgeryStatus(c.status);
+      const dataStr = isRealized ? (c.dataRealizacao || c.dataAgendada) : c.dataAgendada;
+      const vetName =
+        c.realizadaPorNome ||
+        c.veterinarioResponsavelNome ||
+        (c.veterinarioResponsavelId ? usersById[c.veterinarioResponsavelId]?.name : undefined) ||
+        '-';
+      const obsText = c.observacoesPosOperatorias || c.observacoesPreOperatorias || c.motivoCancelamento || '-';
       return `
         <tr>
-          <td>${dataStr ? format(new Date(dataStr), 'dd/MM/yyyy') : '-'} ${c.horario ? '(' + c.horario + ')' : ''}</td>
-          <td><strong>${animal?.nome || 'Desconhecido'}</strong><br><span style="color:#64748b;font-size:10px;">${animal?.especie || '-'} • ${animal?.sexo || '-'} • ${animal?.temTutor ? 'Com Tutor' : 'Interno'}</span></td>
-          <td><strong>${c.tipoCirurgia || 'Castração'}</strong></td>
-          <td>${c.veterinarioNome || c.cirurgiaoResponsavel || '-'}</td>
+          <td>${formatSpDate(dataStr)} ${c.horario ? '(' + c.horario + ')' : ''}</td>
+          <td><strong>${c.animal?.nome || 'Desconhecido'}</strong><br><span style="color:#64748b;font-size:10px;">${c.animal?.especie || '-'} • ${c.animal?.sexo || '-'} • ${c.animal ? (c.animal.temTutor ? 'Com Tutor' : 'Interno') : 'Sem vínculo'}</span></td>
+          <td><strong>${c.tipoCirurgia || 'Não informado'}</strong></td>
+          <td>${vetName}</td>
           <td><strong>${c.status}</strong></td>
-          <td>${c.observacoes || c.condicoesPosOperatorio || '-'}</td>
+          <td>${obsText}</td>
         </tr>
       `;
     }).join('');
@@ -639,7 +597,7 @@ const ReportsPage: React.FC = () => {
           <div class="card">
             <div class="card-title">Atendimentos Vet</div>
             <div class="card-value">${metrics.totalAtendimentos}</div>
-            <div class="card-sub">🏠 ${metrics.atendimentosInternos} Internos • 👤 ${metrics.atendimentosExternos} Externos</div>
+            <div class="card-sub">🏠 ${metrics.atendimentosInternos} Int. • 👤 ${metrics.atendimentosExternos} Ext. • 🐾 ${metrics.animaisUnicosAtendidos} únicos</div>
           </div>
           <div class="card">
             <div class="card-title">Adoções e Saídas</div>
@@ -719,7 +677,7 @@ const ReportsPage: React.FC = () => {
             <tr>
               <td><strong>Total Geral de Procedimentos Cirúrgicos Realizados</strong></td>
               <td class="text-right font-bold">${serviceCounts.totalCirurgiasRealizadas}</td>
-              <td class="text-right font-bold">100% das cirurgias</td>
+              <td class="text-right font-bold">Agendadas: ${serviceCounts.cirurgiasAgendadas} • Canceladas: ${serviceCounts.cirurgiasCanceladas}</td>
             </tr>
 
             <tr style="background:#f8fafc;"><td colspan="3"><strong>3. Serviços Clínicos Veterinários</strong></td></tr>
@@ -727,6 +685,11 @@ const ReportsPage: React.FC = () => {
               <td>Total de Atendimentos Veterinários Realizados</td>
               <td class="text-right font-bold">${serviceCounts.totalAtendimentos}</td>
               <td class="text-right font-bold">100% dos atendimentos</td>
+            </tr>
+            <tr>
+              <td>Animais Únicos Atendidos no Período</td>
+              <td class="text-right font-bold">${serviceCounts.animaisUnicosAtendidos}</td>
+              <td class="text-right">Pacientes distintos</td>
             </tr>
             <tr>
               <td>↳ Atendimentos a Animais Internos (Sem Tutor / Centro de Controle)</td>
@@ -738,6 +701,20 @@ const ReportsPage: React.FC = () => {
               <td class="text-right font-bold">${serviceCounts.atendimentosExternos}</td>
               <td class="text-right">${serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.atendimentosExternos/serviceCounts.totalAtendimentos)*100) : 0}%</td>
             </tr>
+            ${serviceCounts.atendimentosInstitucionais > 0 ? `
+            <tr>
+              <td>↳ Encaminhamentos Institucionais (ONG / Órgão Público — informativo)</td>
+              <td class="text-right font-bold">${serviceCounts.atendimentosInstitucionais}</td>
+              <td class="text-right">Identificação separada</td>
+            </tr>
+            ` : ''}
+            ${serviceCounts.atendimentosSemVinculo > 0 ? `
+            <tr>
+              <td>↳ Registros Sem Vínculo de Animal</td>
+              <td class="text-right font-bold">${serviceCounts.atendimentosSemVinculo}</td>
+              <td class="text-right">Não classificados</td>
+            </tr>
+            ` : ''}
             <tr style="background:#f1f5f9;"><td colspan="3"><em>Quantitativo por Resumo de Diagnóstico / Suspeita Preenchida (Contagem por Atendimento)</em></td></tr>
             ${Object.entries(serviceCounts.diagnosticoCounts).map(([diagName, count]: [string, number]) => `
               <tr>
@@ -759,9 +736,14 @@ const ReportsPage: React.FC = () => {
               <td class="text-right">${serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.solturas/serviceCounts.totalResgates)*100) : 0}% das entradas</td>
             </tr>
             <tr>
-              <td>Altas Médicas Veterinárias Concedidas</td>
-              <td class="text-right font-bold">${serviceCounts.altas}</td>
-              <td class="text-right">${serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.altas/serviceCounts.totalResgates)*100) : 0}% das entradas</td>
+              <td>Altas Clínicas (Atendimentos Ambulatoriais Concluídos)</td>
+              <td class="text-right font-bold">${serviceCounts.altasClinicas}</td>
+              <td class="text-right">${serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.altasClinicas/serviceCounts.totalAtendimentos)*100) : 0}% dos atendimentos</td>
+            </tr>
+            <tr>
+              <td>Altas de Internação (Saídas de Acomodação/Baia)</td>
+              <td class="text-right font-bold">${serviceCounts.altasInternacao}</td>
+              <td class="text-right">${serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.altasInternacao/serviceCounts.totalResgates)*100) : 0}% das entradas</td>
             </tr>
             <tr>
               <td>Total de Óbitos Registrados no Período</td>
@@ -782,17 +764,22 @@ const ReportsPage: React.FC = () => {
             ${!isResumido ? `
             <tr style="background:#f8fafc;"><td colspan="3"><strong>5. Gestão de Acomodações e Manejo de Baias</strong></td></tr>
             <tr>
-              <td>Total de Alocações / Movimentações em Baias</td>
+              <td>Total de Movimentações em Baias no Período</td>
               <td class="text-right font-bold">${serviceCounts.totalAcomodacoes}</td>
-              <td class="text-right">Registros de Manejo</td>
+              <td class="text-right">${serviceCounts.animaisUnicosInternados} animais únicos</td>
             </tr>
             <tr>
-              <td>↳ Baias Atualmente Ocupadas</td>
+              <td>↳ Entradas / Novas Internações no Período</td>
+              <td class="text-right font-bold">${serviceCounts.novasInternacoes}</td>
+              <td class="text-right">Registros iniciados</td>
+            </tr>
+            <tr>
+              <td>↳ Ocupações Ainda Ativas deste Recorte</td>
               <td class="text-right font-bold">${serviceCounts.acomodacoesAtivas}</td>
-              <td class="text-right">Ativas no Centro</td>
+              <td class="text-right">Em curso</td>
             </tr>
             <tr>
-              <td>↳ Liberações / Desocupações Efetuadas</td>
+              <td>↳ Liberações / Saídas Efetuadas no Período</td>
               <td class="text-right font-bold">${serviceCounts.acomodacoesLiberadas}</td>
               <td class="text-right">Concluídas</td>
             </tr>
@@ -874,7 +861,7 @@ const ReportsPage: React.FC = () => {
             </tbody>
           </table>
 
-          <h3>4. Histórico de Saídas e Desfechos (${filteredStatusLogs.length})</h3>
+          <h3>4. Histórico de Saídas e Desfechos (${filteredOutcomes.length})</h3>
           <table>
             <thead>
               <tr>
@@ -966,7 +953,7 @@ const ReportsPage: React.FC = () => {
     // Cabeçalho do CSV
     csvContent += `RELATÓRIO TÉCNICO SISBEM - BEM-ESTAR ANIMAL (${isResumido ? 'RESUMIDO QUANTITATIVO' : 'ANALÍTICO COMPLETO'})\n`;
     csvContent += `PERÍODO,${periodDescription}\n`;
-    csvContent += `GERADO EM,${format(new Date(), 'dd/MM/yyyy HH:mm')}\n`;
+    csvContent += `GERADO EM,${formatSpDateTime(new Date())}\n`;
     csvContent += `RESPONSÁVEL,${currentUser?.name || 'Sistema SISBEM'}\n\n`;
 
     // Resumo de Indicadores e Quantidades de Serviços
@@ -982,41 +969,47 @@ const ReportsPage: React.FC = () => {
     csvContent += `Castrações em Animais Internos (Sem Tutor),${serviceCounts.castracoesInternos},${serviceCounts.totalCastracoesRealizadas > 0 ? Math.round((serviceCounts.castracoesInternos/serviceCounts.totalCastracoesRealizadas)*100) : 0}%\n`;
     csvContent += `Castrações em Animais Externos (Com Tutor),${serviceCounts.castracoesExternos},${serviceCounts.totalCastracoesRealizadas > 0 ? Math.round((serviceCounts.castracoesExternos/serviceCounts.totalCastracoesRealizadas)*100) : 0}%\n`;
     csvContent += `Outras Cirurgias Realizadas,${serviceCounts.outrasCirurgiasRealizadas},-\n`;
-    csvContent += `Total de Procedimentos Cirúrgicos Realizados,${serviceCounts.totalCirurgiasRealizadas},100%\n`;
+    csvContent += `Total de Procedimentos Cirúrgicos Realizados,${serviceCounts.totalCirurgiasRealizadas},Agendadas: ${serviceCounts.cirurgiasAgendadas} | Canceladas: ${serviceCounts.cirurgiasCanceladas}\n`;
     csvContent += `Total de Atendimentos Veterinários,${serviceCounts.totalAtendimentos},100%\n`;
+    csvContent += `Animais Únicos Atendidos,${serviceCounts.animaisUnicosAtendidos},Pacientes distintos\n`;
     csvContent += `Atendimentos a Animais Internos,${serviceCounts.atendimentosInternos},${serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.atendimentosInternos/serviceCounts.totalAtendimentos)*100) : 0}%\n`;
     csvContent += `Atendimentos a Animais Externos,${serviceCounts.atendimentosExternos},${serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.atendimentosExternos/serviceCounts.totalAtendimentos)*100) : 0}%\n`;
     csvContent += `Adoções Concluídas,${serviceCounts.adocoes},${serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.adocoes/serviceCounts.totalResgates)*100) : 0}%\n`;
     csvContent += `Solturas e Devoluções Executadas,${serviceCounts.solturas},${serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.solturas/serviceCounts.totalResgates)*100) : 0}%\n`;
-    csvContent += `Altas Médicas Concedidas,${serviceCounts.altas},${serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.altas/serviceCounts.totalResgates)*100) : 0}%\n`;
+    csvContent += `Altas Clínicas (Ambulatoriais Concluídas),${serviceCounts.altasClinicas},${serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.altasClinicas/serviceCounts.totalAtendimentos)*100) : 0}% dos atendimentos\n`;
+    csvContent += `Altas de Internação (Saídas de Baia),${serviceCounts.altasInternacao},${serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.altasInternacao/serviceCounts.totalResgates)*100) : 0}% das entradas\n`;
     csvContent += `Óbitos Registrados,${serviceCounts.obitos},${serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.obitos/serviceCounts.totalResgates)*100) : 0}%\n`;
 
     if (!isResumido) {
-      csvContent += `Total de Alocações / Movimentações de Baias,${serviceCounts.totalAcomodacoes},-\n`;
-      csvContent += `Acomodações Ativas Atualmente,${serviceCounts.acomodacoesAtivas},-\n\n`;
+      csvContent += `Total de Movimentações de Baias,${serviceCounts.totalAcomodacoes},${serviceCounts.animaisUnicosInternados} animais únicos\n`;
+      csvContent += `Acomodações Ainda Ativas deste Recorte,${serviceCounts.acomodacoesAtivas},-\n\n`;
     } else {
       csvContent += `\n`;
     }
 
     if (!isResumido) {
-      // Tabela detalhada de Animais do Período
       csvContent += `LISTA DE ANIMAIS ACOLHIDOS NO PERÍODO\n`;
       csvContent += `ID,Nome,Espécie,Raça,Porte,Sexo,Origem,Data Resgate,Condição Atual,Local Resgate\n`;
       
       acolhidosAnimals.forEach(a => {
         const origemStr = a.temTutor ? 'Com Tutor (Externo)' : 'Sem Tutor (Interno)';
-        const dataStr = a.dataResgate ? format(new Date(a.dataResgate), 'dd/MM/yyyy') : '';
+        const dataStr = formatSpDate(a.dataResgate, '');
         csvContent += `"${a.id}","${a.nome}","${a.especie}","${a.raca || ''}","${a.porte}","${a.sexo}","${origemStr}","${dataStr}","${a.condicao}","${(a.localResgate || '').replace(/"/g, '""')}"\n`;
       });
 
-      // Tabela detalhada de Cirurgias do Período
       csvContent += `\nLISTA DE CIRURGIAS E CASTRAÇÕES NO PERÍODO\n`;
       csvContent += `ID,Data,Horário,Animal,Espécie,Sexo,Origem,Procedimento,Cirurgião,Status,Observações\n`;
       filteredCirurgias.forEach(c => {
-        const a = allAnimals.find(an => an.id === c.animalId);
-        const dataStr = c.dataRealizacao || c.dataAgendada ? format(new Date(c.dataRealizacao || c.dataAgendada), 'dd/MM/yyyy') : '';
-        const origemStr = a?.temTutor ? 'Com Tutor (Externo)' : 'Sem Tutor (Interno)';
-        csvContent += `"${c.id}","${dataStr}","${c.horario || ''}","${a?.nome || ''}","${a?.especie || ''}","${a?.sexo || ''}","${origemStr}","${c.tipoCirurgia || 'Castração'}","${c.veterinarioNome || c.cirurgiaoResponsavel || ''}","${c.status}","${(c.observacoes || '').replace(/"/g, '""')}"\n`;
+        const isRealized = isRealizedSurgeryStatus(c.status);
+        const dataStr = formatSpDate(isRealized ? (c.dataRealizacao || c.dataAgendada) : c.dataAgendada, '');
+        const origemStr = c.animal ? (c.animal.temTutor ? 'Com Tutor (Externo)' : 'Sem Tutor (Interno)') : 'Sem vínculo';
+        const vetName =
+          c.realizadaPorNome ||
+          c.veterinarioResponsavelNome ||
+          (c.veterinarioResponsavelId ? usersById[c.veterinarioResponsavelId]?.name : undefined) ||
+          '';
+        const obs = (c.observacoesPosOperatorias || c.observacoesPreOperatorias || c.motivoCancelamento || '').replace(/"/g, '""');
+        csvContent += `"${c.id}","${dataStr}","${c.horario || ''}","${c.animal?.nome || ''}","${c.animal?.especie || ''}","${c.animal?.sexo || ''}","${origemStr}","${c.tipoCirurgia || ''}","${vetName}","${c.status}","${obs}"\n`;
       });
     }
 
@@ -1044,7 +1037,7 @@ const ReportsPage: React.FC = () => {
           <div className="text-right border-l-2 border-slate-300 pl-4">
             <div className="text-xs font-bold text-slate-500 uppercase">Documento Oficial</div>
             <div className="text-base font-black text-slate-900">{periodBadge}</div>
-            <div className="text-xs text-slate-600">Emissão: {format(new Date(), "dd/MM/yyyy 'às' HH:mm")}</div>
+            <div className="text-xs text-slate-600">Emissão: {formatSpDateTime(new Date())}</div>
           </div>
         </div>
         <div className="mt-4 bg-slate-100 p-3 rounded-lg border border-slate-300 flex justify-between items-center text-sm font-semibold">
@@ -1062,7 +1055,7 @@ const ReportsPage: React.FC = () => {
             </div>
             <div>
               <h2 className="text-2xl font-bold text-slate-900">Emissão de Relatórios Gerenciais</h2>
-              <p className="text-sm text-slate-500">Gere e imprima relatórios operacionais diários, semanais, mensais e anuais.</p>
+              <p className="text-sm text-slate-500">Consulta oficial direta ao banco Supabase no fuso horário institucional (America/Sao_Paulo).</p>
             </div>
           </div>
         </div>
@@ -1070,22 +1063,33 @@ const ReportsPage: React.FC = () => {
         {/* Botões de Ação */}
         <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
           <button
+            onClick={() => loadOfficialData(true)}
+            disabled={isLoading}
+            className="flex-1 md:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 text-teal-800 font-bold rounded-xl border border-teal-200 transition-all text-sm shadow-sm"
+            title="Recarregar dados oficiais diretamente do Supabase"
+          >
+            <RefreshCw size={16} className={isLoading ? 'animate-spin' : ''} /> Atualizar Dados Oficiais
+          </button>
+          <button
             onClick={() => setShowPrintModal(true)}
-            className="flex-1 md:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded-xl border border-slate-300 transition-all text-sm shadow-sm"
+            disabled={isLoading}
+            className="flex-1 md:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 font-bold rounded-xl border border-slate-300 transition-all text-sm shadow-sm"
             title="Pré-visualizar documento oficial completo antes de imprimir"
           >
             <Eye size={18} /> Pré-visualizar
           </button>
           <button
             onClick={handleExportCSV}
-            className="flex-1 md:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded-xl border border-slate-300 transition-all text-sm shadow-sm"
+            disabled={isLoading}
+            className="flex-1 md:flex-initial flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 font-bold rounded-xl border border-slate-300 transition-all text-sm shadow-sm"
             title="Exportar planilha completa em CSV / Excel"
           >
             <Download size={18} /> Exportar CSV
           </button>
           <button
             onClick={handlePrint}
-            className="flex-1 md:flex-initial flex items-center justify-center gap-2 px-6 py-2.5 bg-teal-600 hover:bg-teal-700 text-white font-extrabold rounded-xl shadow-md transition-all text-sm"
+            disabled={isLoading}
+            className="flex-1 md:flex-initial flex items-center justify-center gap-2 px-6 py-2.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white font-extrabold rounded-xl shadow-md transition-all text-sm"
           >
             <Printer size={18} /> Imprimir / PDF
           </button>
@@ -1312,6 +1316,46 @@ const ReportsPage: React.FC = () => {
         </div>
       </div>
 
+      {/* ESTADO DE CARREGAMENTO / ERRO / NOTAS METODOLÓGICAS */}
+      {isLoading && (
+        <div className="no-print bg-white border border-teal-200 rounded-2xl p-6 flex items-center justify-center gap-3 text-teal-800 font-bold shadow-sm">
+          <Loader2 size={20} className="animate-spin text-teal-600" />
+          <span>Consultando registros oficiais no Supabase para {periodBadge}...</span>
+        </div>
+      )}
+
+      {loadError && !isLoading && (
+        <div className="no-print bg-red-50 border border-red-200 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-red-900">
+          <div className="flex items-start gap-3">
+            <AlertCircle size={20} className="text-red-600 shrink-0 mt-0.5" />
+            <div className="text-xs">
+              <div className="font-extrabold">Falha ao carregar dados oficiais do Supabase</div>
+              <div className="text-red-700 mt-0.5">{loadError}</div>
+            </div>
+          </div>
+          <button
+            onClick={() => loadOfficialData(true)}
+            className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg transition-all"
+          >
+            Tentar novamente
+          </button>
+        </div>
+      )}
+
+      {reportData && reportData.limitations.length > 0 && (
+        <div className="no-print bg-amber-50/80 border border-amber-200 rounded-2xl p-4 space-y-1.5 text-amber-950">
+          <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-amber-800">
+            <AlertCircle size={15} className="text-amber-600 shrink-0" />
+            Nota de Transparência e Dados Históricos
+          </div>
+          <ul className="list-disc pl-5 text-xs text-amber-900 space-y-1">
+            {reportData.limitations.map((item, idx) => (
+              <li key={idx}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* CARDS DE RESUMO DE INDICADORES (Impresso e em tela) */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3.5 print:grid-cols-5">
         
@@ -1344,7 +1388,10 @@ const ReportsPage: React.FC = () => {
           </div>
           <div className="text-2xl sm:text-3xl font-black text-slate-900">{metrics.totalAtendimentos}</div>
           <div className="text-[11px] font-semibold text-slate-500 flex items-center gap-1.5 flex-wrap">
-            <span>🏠 {metrics.atendimentosInternos} internos</span> • <span>👤 {metrics.atendimentosExternos} ext.</span>
+            <span>🏠 {metrics.atendimentosInternos} internos</span> • <span>👤 {metrics.atendimentosExternos} ext.</span> • <span>🐾 {metrics.animaisUnicosAtendidos} únicos</span>
+            {metrics.atendimentosSemVinculo > 0 && (
+              <span className="text-amber-700">• ⚠️ {metrics.atendimentosSemVinculo} sem vínculo</span>
+            )}
           </div>
         </div>
 
@@ -1355,7 +1402,7 @@ const ReportsPage: React.FC = () => {
           </div>
           <div className="text-2xl sm:text-3xl font-black text-slate-900">{metrics.adocoesNoPeriodo + metrics.solturasNoPeriodo}</div>
           <div className="text-[11px] font-semibold text-slate-500 flex items-center gap-1.5 flex-wrap">
-            <span>❤️ {metrics.adocoesNoPeriodo} adota.</span> • <span>🌿 {metrics.solturasNoPeriodo} solturas</span>
+            <span>❤️ {metrics.adocoesNoPeriodo} adoções</span> • <span>🌿 {metrics.solturasNoPeriodo} solturas</span>
           </div>
         </div>
 
@@ -1380,7 +1427,7 @@ const ReportsPage: React.FC = () => {
             { id: 'ANIMAIS', label: 'Animais Acolhidos', count: acolhidosAnimals.length },
             { id: 'CIRURGIAS', label: 'Cirurgias e Castrações', count: filteredCirurgias.length },
             { id: 'ATENDIMENTOS', label: 'Atendimentos Médicos', count: filteredRecords.length },
-            { id: 'DESFECHOS', label: 'Histórico de Saídas', count: filteredStatusLogs.length },
+            { id: 'DESFECHOS', label: 'Histórico de Saídas', count: filteredOutcomes.length },
             { id: 'ACOMODACOES', label: 'Acomodações e Baias', count: filteredOccupations.length },
           ].map(tab => (
             <button
@@ -1510,7 +1557,17 @@ const ReportsPage: React.FC = () => {
                     <tr className="bg-slate-50">
                       <td className="p-3 font-bold text-slate-900">Total Geral de Cirurgias Realizadas</td>
                       <td className="p-3 font-black text-right text-slate-900 text-sm">{serviceCounts.totalCirurgiasRealizadas}</td>
-                      <td className="p-3 font-bold text-right text-slate-700">100% das cirurgias</td>
+                      <td className="p-3 font-bold text-right text-slate-700">100% das realizadas</td>
+                    </tr>
+                    <tr>
+                      <td className="p-3 pl-6 text-slate-600">↳ Cirurgias Agendadas / Em Preparo no Período</td>
+                      <td className="p-3 font-bold text-right text-amber-700">{serviceCounts.cirurgiasAgendadas}</td>
+                      <td className="p-3 text-right text-slate-500">Fila cirúrgica</td>
+                    </tr>
+                    <tr>
+                      <td className="p-3 pl-6 text-slate-600">↳ Cirurgias Canceladas no Período</td>
+                      <td className="p-3 font-bold text-right text-slate-600">{serviceCounts.cirurgiasCanceladas}</td>
+                      <td className="p-3 text-right text-slate-400">Excluídas das realizadas</td>
                     </tr>
 
                     {/* 3. Serviços Clínicos Veterinários */}
@@ -1525,6 +1582,11 @@ const ReportsPage: React.FC = () => {
                       <td className="p-3 font-bold text-right text-blue-700">100% dos atendimentos</td>
                     </tr>
                     <tr>
+                      <td className="p-3 pl-6 text-slate-700 font-semibold">↳ Animais Únicos Atendidos no Período</td>
+                      <td className="p-3 font-bold text-right text-blue-800">{serviceCounts.animaisUnicosAtendidos}</td>
+                      <td className="p-3 text-right text-slate-500">Pacientes distintos</td>
+                    </tr>
+                    <tr>
                       <td className="p-3 pl-6 text-slate-600">↳ Atendimentos a Animais Internos (Sem Tutor / Centro de Controle)</td>
                       <td className="p-3 font-bold text-right text-slate-900">{serviceCounts.atendimentosInternos}</td>
                       <td className="p-3 text-right text-slate-500">{serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.atendimentosInternos/serviceCounts.totalAtendimentos)*100) : 0}%</td>
@@ -1534,6 +1596,20 @@ const ReportsPage: React.FC = () => {
                       <td className="p-3 font-bold text-right text-indigo-700">{serviceCounts.atendimentosExternos}</td>
                       <td className="p-3 text-right text-indigo-700">{serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.atendimentosExternos/serviceCounts.totalAtendimentos)*100) : 0}%</td>
                     </tr>
+                    {serviceCounts.atendimentosInstitucionais > 0 && (
+                      <tr>
+                        <td className="p-3 pl-6 text-slate-600">↳ Encaminhamentos Institucionais (ONG / Órgão Público — conforme vínculo)</td>
+                        <td className="p-3 font-bold text-right text-slate-700">{serviceCounts.atendimentosInstitucionais}</td>
+                        <td className="p-3 text-right text-slate-500">Solicitante institucional</td>
+                      </tr>
+                    )}
+                    {serviceCounts.atendimentosSemVinculo > 0 && (
+                      <tr>
+                        <td className="p-3 pl-6 text-amber-800 font-semibold">↳ Atendimentos Sem Vínculo de Animal (Não classificados)</td>
+                        <td className="p-3 font-bold text-right text-amber-800">{serviceCounts.atendimentosSemVinculo}</td>
+                        <td className="p-3 text-right text-amber-700">Sem tutor/animal</td>
+                      </tr>
+                    )}
                     <tr className="bg-slate-100/80">
                       <td colSpan={3} className="p-2.5 pl-6 font-bold text-slate-700 text-[10px] uppercase tracking-wider">
                         ↳ Quantitativo por Resumo do Diagnóstico / Suspeita Preenchida (Por Atendimento)
@@ -1573,9 +1649,14 @@ const ReportsPage: React.FC = () => {
                       <td className="p-3 text-right text-slate-500">{serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.solturas/serviceCounts.totalResgates)*100) : 0}% das entradas</td>
                     </tr>
                     <tr>
-                      <td className="p-3 pl-6 text-slate-600">↳ Altas Médicas Veterinárias Concedidas</td>
-                      <td className="p-3 font-bold text-right text-slate-900">{serviceCounts.altas}</td>
-                      <td className="p-3 text-right text-slate-500">{serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.altas/serviceCounts.totalResgates)*100) : 0}% das entradas</td>
+                      <td className="p-3 pl-6 text-slate-600">↳ Altas Clínicas (Atendimentos Ambulatoriais Concluídos)</td>
+                      <td className="p-3 font-bold text-right text-slate-900">{serviceCounts.altasClinicas}</td>
+                      <td className="p-3 text-right text-slate-500">{serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.altasClinicas/serviceCounts.totalAtendimentos)*100) : 0}% dos atendimentos</td>
+                    </tr>
+                    <tr>
+                      <td className="p-3 pl-6 text-slate-600">↳ Altas de Internação (Saídas Efetivas de Baia/Acomodação)</td>
+                      <td className="p-3 font-bold text-right text-slate-900">{serviceCounts.altasInternacao}</td>
+                      <td className="p-3 text-right text-slate-500">{serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.altasInternacao/serviceCounts.totalResgates)*100) : 0}% das entradas</td>
                     </tr>
                     <tr>
                       <td className="p-3 font-bold text-slate-900">Total de Óbitos Registrados no Período</td>
@@ -1658,7 +1739,15 @@ const ReportsPage: React.FC = () => {
                       </tr>
                       <tr>
                         <td className="p-3 text-slate-600">Atendimentos Médicos Concluídos</td>
-                        <td className="p-3 font-bold text-right text-blue-700">{metrics.totalAtendimentos}</td>
+                        <td className="p-3 font-bold text-right text-blue-700">
+                          {metrics.totalAtendimentos} <span className="text-[10px] font-medium text-slate-500">({metrics.animaisUnicosAtendidos} únicos)</span>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="p-3 text-slate-600">Altas Clínicas / Altas de Internação</td>
+                        <td className="p-3 font-bold text-right text-slate-900">
+                          {metrics.altasClinicasNoPeriodo} / {metrics.altasInternacaoNoPeriodo}
+                        </td>
                       </tr>
                       <tr>
                         <td className="p-3 text-slate-600">Adoções Registradas</td>
@@ -1678,388 +1767,541 @@ const ReportsPage: React.FC = () => {
         )}
 
         {/* ABA: LISTA DE ANIMAIS ACOLHIDOS NO PERÍODO */}
-        {activeTab === 'ANIMAIS' && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="p-4">Animal</th>
-                  <th className="p-4">Espécie / Porte</th>
-                  <th className="p-4">Origem</th>
-                  <th className="p-4">Data Resgate</th>
-                  <th className="p-4">Solicitante</th>
-                  <th className="p-4">Status Atual</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {acolhidosAnimals.map(animal => (
-                  <tr key={animal.id} className="hover:bg-slate-50 transition-colors">
-                    <td className="p-4 font-bold text-slate-900">
-                      <div className="flex items-center gap-2">
-                        <span>{animal.nome}</span>
-                        {animal.resgateSamuvet && (
-                          <span className="bg-amber-100 text-amber-800 text-[9px] px-1.5 py-0.5 rounded font-black">SAMUVET</span>
-                        )}
-                      </div>
-                      <div className="text-[10px] font-normal text-slate-400">{animal.raca || 'Sem raça definida'}</div>
-                    </td>
-                    <td className="p-4 font-medium text-slate-700">
-                      {animal.especie} • {animal.porte} • {animal.sexo}
-                    </td>
-                    <td className="p-4 font-semibold">
-                      {animal.temTutor ? (
-                        <span className="text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded text-[10px] font-bold">Com Tutor</span>
-                      ) : (
-                        <span className="text-teal-700 bg-teal-50 px-2 py-0.5 rounded text-[10px] font-bold">Sem Tutor (Interno)</span>
-                      )}
-                    </td>
-                    <td className="p-4 font-medium text-slate-600">
-                      {animal.dataResgate ? format(new Date(animal.dataResgate), 'dd/MM/yyyy') : '-'}
-                    </td>
-                    <td className="p-4 font-medium text-slate-600">
-                      {animal.solicitante?.nomeCompleto || 'Direto'}
-                    </td>
-                    <td className="p-4">
-                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-800 border border-slate-200">
-                        {animal.condicao}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-                {acolhidosAnimals.length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="p-8 text-center text-slate-400 italic">
-                      Nenhum animal acolhido registrado no período selecionado.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {/* ABA: LISTA DE CIRURGIAS E CASTRAÇÕES NO PERÍODO */}
-        {activeTab === 'CIRURGIAS' && (
-          <div className="overflow-x-auto">
-            <div className="p-4 bg-pink-50/50 border-b border-pink-100 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <div className="p-2 bg-pink-100 text-pink-700 rounded-xl">
-                  <Scissors size={20} />
-                </div>
-                <div>
-                  <h4 className="font-extrabold text-slate-900 text-sm">Controle de Procedimentos Cirúrgicos e Esterilizações</h4>
-                  <p className="text-xs text-slate-500">Mostrando {filteredCirurgias.length} registros no período filtrado</p>
-                </div>
-              </div>
-              <div className="flex items-center gap-3 text-xs">
-                <span className="bg-emerald-100 text-emerald-800 font-bold px-2.5 py-1 rounded-lg">
-                  {metrics.totalCastracoesRealizadas} Castrações Concluídas
-                </span>
-                <span className="bg-amber-100 text-amber-800 font-bold px-2.5 py-1 rounded-lg">
-                  {metrics.cirurgiasAgendadas} Agendadas / Fila
-                </span>
-              </div>
-            </div>
-            <table className="w-full text-left border-collapse">
-              <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="p-4">Data / Horário</th>
-                  <th className="p-4">Paciente</th>
-                  <th className="p-4">Espécie / Sexo</th>
-                  <th className="p-4">Tipo de Cirurgia</th>
-                  <th className="p-4">Veterinário Cirurgião</th>
-                  <th className="p-4">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {filteredCirurgias.map(cir => {
-                  const animal = allAnimals.find(a => a.id === cir.animalId);
-                  const isCastracao = (cir.tipoCirurgia || '').toLowerCase().includes('castra') ||
-                    (cir.tipoCirurgia || '').toLowerCase().includes('osh') ||
-                    (cir.tipoCirurgia || '').toLowerCase().includes('orquiectomia');
-                  return (
-                    <tr key={cir.id} className="hover:bg-slate-50 transition-colors">
-                      <td className="p-4 font-semibold text-slate-800">
-                        {cir.dataAgendamento ? format(new Date(cir.dataAgendamento), 'dd/MM/yyyy') : '-'}
-                        {cir.horarioAgendamento && <span className="text-slate-400 font-normal ml-1">às {cir.horarioAgendamento}</span>}
-                      </td>
-                      <td className="p-4 font-bold text-slate-900">
-                        <div className="flex items-center gap-2">
-                          <span>{animal?.nome || cir.animalNome || 'Paciente'}</span>
-                          {animal?.microchip && (
-                            <span className="text-[9px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-mono">
-                              🏷️ {animal.microchip}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[10px] font-normal text-slate-500">
-                          {animal?.temTutor ? 'Com Tutor (Externo)' : 'Sem Tutor (Interno)'}
-                        </div>
-                      </td>
-                      <td className="p-4 font-medium text-slate-700">
-                        {animal?.especie || '-'} • {animal?.sexo || '-'} • {animal?.porte || '-'}
-                      </td>
-                      <td className="p-4">
-                        <div className="flex items-center gap-1.5">
-                          {isCastracao && <Scissors size={14} className="text-pink-600" />}
-                          <span className={`font-bold ${isCastracao ? 'text-pink-900' : 'text-slate-800'}`}>
-                            {cir.tipoCirurgia}
-                          </span>
-                        </div>
-                        {cir.observacoesPreOperatorias && (
-                          <div className="text-[10px] text-slate-400 max-w-xs truncate">{cir.observacoesPreOperatorias}</div>
-                        )}
-                      </td>
-                      <td className="p-4 font-medium text-slate-700">
-                        {cir.veterinarioResponsavel || '-'}
-                      </td>
-                      <td className="p-4">
-                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold ${
-                          cir.status === CirurgiaStatus.REALIZADA ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
-                          cir.status === CirurgiaStatus.AGENDADA ? 'bg-blue-100 text-blue-800 border border-blue-200' :
-                          cir.status === CirurgiaStatus.EM_PREPARO ? 'bg-amber-100 text-amber-800 border border-amber-200' :
-                          'bg-slate-100 text-slate-700'
-                        }`}>
-                          {cir.status}
-                        </span>
-                      </td>
+        {activeTab === 'ANIMAIS' && (() => {
+          const total = acolhidosAnimals.length;
+          const totalPages = Math.max(1, Math.ceil(total / ITEMS_PER_PAGE));
+          const safePage = Math.min(tablePage, totalPages);
+          const pageRows = acolhidosAnimals.slice((safePage - 1) * ITEMS_PER_PAGE, safePage * ITEMS_PER_PAGE);
+          return (
+            <div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th className="p-4">Animal</th>
+                      <th className="p-4">Espécie / Porte</th>
+                      <th className="p-4">Origem</th>
+                      <th className="p-4">Data Resgate</th>
+                      <th className="p-4">Solicitante</th>
+                      <th className="p-4">Status Atual</th>
                     </tr>
-                  );
-                })}
-                {filteredCirurgias.length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="p-8 text-center text-slate-400 italic">
-                      Nenhum procedimento cirúrgico ou castração registrado no período selecionado.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        {/* ABA: ATENDIMENTOS VETERINÁRIOS */}
-        {activeTab === 'ATENDIMENTOS' && (
-          <div className="space-y-6">
-            {/* Cards quantitativos de suspeita/diagnóstico por atendimento */}
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="p-1.5 bg-blue-100 text-blue-800 rounded-lg">🩺</span>
-                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-800">
-                    Quantitativo por Resumo de Diagnóstico / Suspeita Preenchida
-                  </h4>
-                </div>
-                <span className="text-[11px] font-semibold text-slate-500 bg-white px-2.5 py-1 rounded-full border border-slate-200 shadow-2xs">
-                  Total: <strong className="text-blue-900 font-extrabold">{filteredRecords.length}</strong> atendimentos no período
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5 pt-1">
-                {Object.entries(serviceCounts.diagnosticoCounts).map(([diagName, count]: [string, number]) => {
-                  const percent = serviceCounts.totalAtendimentos > 0 ? Math.round((Number(count) / serviceCounts.totalAtendimentos) * 100) : 0;
-                  return (
-                    <div key={diagName} className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-between shadow-2xs">
-                      <span className="text-[11px] font-bold text-slate-700 truncate" title={diagName}>{diagName}</span>
-                      <div className="flex items-baseline justify-between mt-1">
-                        <span className="text-lg font-black text-slate-900">{count}</span>
-                        <span className="text-[10px] font-bold text-slate-400">{percent}%</span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="text-[10px] text-slate-500 italic">
-                * Contagem realizada com base no campo Resumo do Diagnóstico de cada atendimento registrado (contando ocorrências por atendimento, não por animal único).
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                  <tr>
-                    <th className="p-4">Data / Hora</th>
-                    <th className="p-4">Animal</th>
-                    <th className="p-4">Anamnese / Queixa</th>
-                    <th className="p-4">Diagnóstico / Conduta</th>
-                    <th className="p-4">Status Recomendado</th>
-                    <th className="p-4">Receitas</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
-                  {filteredRecords.map(rec => {
-                    const animal = allAnimals.find(a => a.id === rec.animalId);
-                    return (
-                      <tr key={rec.id} className="hover:bg-slate-50 transition-colors">
-                        <td className="p-4 font-bold text-slate-700 whitespace-nowrap">
-                          {format(new Date(rec.dataAtendimento), 'dd/MM/yyyy HH:mm')}
-                        </td>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {pageRows.map(animal => (
+                      <tr key={animal.id} className="hover:bg-slate-50 transition-colors">
                         <td className="p-4 font-bold text-slate-900">
-                          {animal?.nome || 'Desconhecido'}
+                          <div className="flex items-center gap-2">
+                            <span>{animal.nome}</span>
+                            {animal.resgateSamuvet && (
+                              <span className="bg-amber-100 text-amber-800 text-[9px] px-1.5 py-0.5 rounded font-black">SAMUVET</span>
+                            )}
+                          </div>
+                          <div className="text-[10px] font-normal text-slate-400">{animal.raca || 'Sem raça definida'}</div>
                         </td>
-                        <td className="p-4 font-medium text-slate-600 max-w-xs truncate">
-                          {rec.procedimentoOuAnamnese || '-'}
+                        <td className="p-4 font-medium text-slate-700">
+                          {animal.especie} • {animal.porte} • {animal.sexo}
                         </td>
-                        <td className="p-4 font-medium text-slate-800 max-w-xs truncate">
-                          {rec.diagnosticoClinico || rec.diagnosticoProcedimentos || '-'}
-                        </td>
-                        <td className="p-4 font-bold text-teal-700">
-                          {rec.recommendedCondicao || '-'}
+                        <td className="p-4 font-semibold">
+                          {animal.temTutor ? (
+                            <span className="text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded text-[10px] font-bold">Com Tutor</span>
+                          ) : (
+                            <span className="text-teal-700 bg-teal-50 px-2 py-0.5 rounded text-[10px] font-bold">Sem Tutor (Interno)</span>
+                          )}
                         </td>
                         <td className="p-4 font-medium text-slate-600">
-                          {rec.prescriptions?.length || 0} medicamentos
+                          {formatSpDate(animal.dataResgate)}
                         </td>
-                      </tr>
-                    );
-                  })}
-                  {filteredRecords.length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="p-8 text-center text-slate-400 italic">
-                        Nenhum atendimento veterinário realizado no período.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* ABA: HISTÓRICO DE SAÍDAS / DESFECHOS */}
-        {activeTab === 'DESFECHOS' && (
-          <div className="space-y-4">
-            <div className="p-4 bg-slate-50 border-b border-slate-200 grid grid-cols-2 md:grid-cols-4 gap-4">
-              <div className="bg-white p-3 rounded-xl border border-slate-200">
-                <div className="text-[10px] font-black uppercase text-slate-400">Total de Desfechos</div>
-                <div className="text-xl font-black text-slate-900">{serviceCounts.totalDesfechos}</div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-emerald-200">
-                <div className="text-[10px] font-black uppercase text-emerald-600">Adoções / Solturas</div>
-                <div className="text-xl font-black text-emerald-800">{serviceCounts.adocoes + serviceCounts.solturas}</div>
-                <div className="text-[10px] text-slate-500 font-semibold">❤️ {serviceCounts.adocoes} Adoções • 🌿 {serviceCounts.solturas} Solturas</div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-slate-300">
-                <div className="text-[10px] font-black uppercase text-slate-600">Óbitos Totais</div>
-                <div className="text-xl font-black text-slate-900">{serviceCounts.obitos}</div>
-                <div className="text-[10px] text-slate-500 font-semibold">
-                  {serviceCounts.totalResgates > 0 ? `${Math.round((serviceCounts.obitos / serviceCounts.totalResgates) * 100)}% das entradas` : '0%'}
-                </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-slate-300">
-                <div className="text-[10px] font-black uppercase text-slate-600">Classificação dos Óbitos</div>
-                <div className="text-xs font-bold text-slate-800 space-y-0.5 mt-1">
-                  <div>🌿 Óbito Natural: <span className="font-black text-slate-900">{serviceCounts.obitosNatural}</span></div>
-                  <div>✝️ Eutanásia: <span className="font-black text-slate-900">{serviceCounts.obitosEutanasia}</span></div>
-                </div>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                  <tr>
-                    <th className="p-4">Data</th>
-                    <th className="p-4">Animal</th>
-                    <th className="p-4">Status Anterior</th>
-                    <th className="p-4">Novo Status (Desfecho)</th>
-                    <th className="p-4">Causa / Detalhamento do Óbito</th>
-                    <th className="p-4">Responsável</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
-                  {filteredStatusLogs.map(log => {
-                    const animal = allAnimals.find(a => a.id === log.animalId);
-                    const user = allUsers.find(u => u.id === log.usuarioId);
-                    return (
-                      <tr key={log.id} className="hover:bg-slate-50 transition-colors">
-                        <td className="p-4 font-bold text-slate-700 whitespace-nowrap">
-                          {format(new Date(log.dataAlteracao), 'dd/MM/yyyy HH:mm')}
-                        </td>
-                        <td className="p-4 font-bold text-slate-900">
-                          {animal?.nome || 'Desconhecido'}
-                        </td>
-                        <td className="p-4 font-medium text-slate-500">
-                          {log.statusAnterior || 'Início'}
+                        <td className="p-4 font-medium text-slate-600">
+                          {animal.solicitanteNome || 'Direto'}
                         </td>
                         <td className="p-4">
-                          <span className={`px-2.5 py-1 rounded font-extrabold text-[10px] uppercase border ${
-                            log.statusNovo === AnimalCondicao.ADOTADO ? 'bg-emerald-100 text-emerald-800 border-emerald-300' :
-                            log.statusNovo === AnimalCondicao.SOLTURA ? 'bg-teal-100 text-teal-800 border-teal-300' :
-                            log.statusNovo === AnimalCondicao.OBITO ? 'bg-slate-900 text-white border-slate-900' :
-                            'bg-slate-100 text-slate-800 border-slate-300'
-                          }`}>
-                            {log.statusNovo}
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-800 border border-slate-200">
+                            {animal.condicao}
                           </span>
                         </td>
-                        <td className="p-4 font-semibold text-slate-700">
-                          {log.statusNovo === AnimalCondicao.OBITO ? (animal?.causaObito || '-') : '-'}
+                      </tr>
+                    ))}
+                    {total === 0 && (
+                      <tr>
+                        <td colSpan={6} className="p-8 text-center text-slate-400 italic">
+                          Nenhum animal acolhido registrado no período selecionado.
                         </td>
-                        <td className="p-4 font-medium text-slate-600">
-                          {user?.name || 'Sistema'}
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {totalPages > 1 && (
+                <div className="no-print px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                  <span>Mostrando {(safePage - 1) * ITEMS_PER_PAGE + 1}–{Math.min(safePage * ITEMS_PER_PAGE, total)} de {total} animais</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setTablePage(Math.max(1, safePage - 1))}
+                      disabled={safePage <= 1}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      <ChevronLeft size={14} /> Anterior
+                    </button>
+                    <span className="font-bold text-slate-800">Página {safePage} de {totalPages}</span>
+                    <button
+                      onClick={() => setTablePage(Math.min(totalPages, safePage + 1))}
+                      disabled={safePage >= totalPages}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      Próxima <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* ABA: LISTA DE CIRURGIAS E CASTRAÇÕES NO PERÍODO */}
+        {activeTab === 'CIRURGIAS' && (() => {
+          const total = filteredCirurgias.length;
+          const totalPages = Math.max(1, Math.ceil(total / ITEMS_PER_PAGE));
+          const safePage = Math.min(tablePage, totalPages);
+          const pageRows = filteredCirurgias.slice((safePage - 1) * ITEMS_PER_PAGE, safePage * ITEMS_PER_PAGE);
+          return (
+            <div className="overflow-x-auto">
+              <div className="p-4 bg-pink-50/50 border-b border-pink-100 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="p-2 bg-pink-100 text-pink-700 rounded-xl">
+                    <Scissors size={20} />
+                  </div>
+                  <div>
+                    <h4 className="font-extrabold text-slate-900 text-sm">Controle de Procedimentos Cirúrgicos e Esterilizações</h4>
+                    <p className="text-xs text-slate-500">Mostrando {total} registros no período filtrado</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 text-xs flex-wrap">
+                  <span className="bg-emerald-100 text-emerald-800 font-bold px-2.5 py-1 rounded-lg">
+                    {metrics.totalCastracoesRealizadas} Castrações Concluídas
+                  </span>
+                  <span className="bg-amber-100 text-amber-800 font-bold px-2.5 py-1 rounded-lg">
+                    {metrics.cirurgiasAgendadas} Agendadas / Fila
+                  </span>
+                  {metrics.cirurgiasCanceladas > 0 && (
+                    <span className="bg-slate-200 text-slate-700 font-bold px-2.5 py-1 rounded-lg">
+                      {metrics.cirurgiasCanceladas} Canceladas
+                    </span>
+                  )}
+                </div>
+              </div>
+              <table className="w-full text-left border-collapse">
+                <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th className="p-4">Data / Horário</th>
+                    <th className="p-4">Paciente</th>
+                    <th className="p-4">Espécie / Sexo</th>
+                    <th className="p-4">Tipo de Cirurgia</th>
+                    <th className="p-4">Veterinário Cirurgião</th>
+                    <th className="p-4">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {pageRows.map(cir => {
+                    const animal = cir.animal;
+                    const isCastracao = isCastrationProcedure(cir.tipoCirurgia);
+                    const dateRef = isRealizedSurgeryStatus(cir.status)
+                      ? (cir.dataRealizacao || cir.dataAgendada)
+                      : cir.dataAgendada;
+                    const vetNome =
+                      cir.realizadaPorNome ||
+                      cir.veterinarioResponsavelNome ||
+                      (cir.veterinarioResponsavelId ? usersById[cir.veterinarioResponsavelId]?.name : undefined) ||
+                      '-';
+                    const obsText = cir.observacoesPosOperatorias || cir.observacoesPreOperatorias || cir.motivoCancelamento;
+                    return (
+                      <tr key={cir.id} className="hover:bg-slate-50 transition-colors">
+                        <td className="p-4 font-semibold text-slate-800">
+                          {formatSpDate(dateRef)}
+                          {cir.horario && <span className="text-slate-400 font-normal ml-1">às {cir.horario}</span>}
+                        </td>
+                        <td className="p-4 font-bold text-slate-900">
+                          <div className="flex items-center gap-2">
+                            <span>{animal?.nome || 'Paciente'}</span>
+                            {animal?.numeroMicrochip && (
+                              <span className="text-[9px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-mono">
+                                🏷️ {animal.numeroMicrochip}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] font-normal text-slate-500">
+                            {animal ? (animal.temTutor ? 'Com Tutor (Externo)' : 'Sem Tutor (Interno)') : 'Sem vínculo'}
+                          </div>
+                        </td>
+                        <td className="p-4 font-medium text-slate-700">
+                          {animal?.especie || '-'} • {animal?.sexo || '-'} • {animal?.porte || '-'}
+                        </td>
+                        <td className="p-4">
+                          <div className="flex items-center gap-1.5">
+                            {isCastracao && <Scissors size={14} className="text-pink-600" />}
+                            <span className={`font-bold ${isCastracao ? 'text-pink-900' : 'text-slate-800'}`}>
+                              {cir.tipoCirurgia || '-'}
+                            </span>
+                          </div>
+                          {obsText && (
+                            <div className="text-[10px] text-slate-400 max-w-xs truncate">{obsText}</div>
+                          )}
+                        </td>
+                        <td className="p-4 font-medium text-slate-700">
+                          {vetNome}
+                        </td>
+                        <td className="p-4">
+                          <span className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold ${
+                            isRealizedSurgeryStatus(cir.status) ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
+                            isCanceledSurgeryStatus(cir.status) ? 'bg-red-100 text-red-700 border border-red-200' :
+                            cir.status === CirurgiaStatus.EM_PREPARO ? 'bg-amber-100 text-amber-800 border border-amber-200' :
+                            'bg-blue-100 text-blue-800 border border-blue-200'
+                          }`}>
+                            {cir.status}
+                          </span>
                         </td>
                       </tr>
                     );
                   })}
-                  {filteredStatusLogs.length === 0 && (
+                  {total === 0 && (
                     <tr>
                       <td colSpan={6} className="p-8 text-center text-slate-400 italic">
-                        Nenhuma alteração de status/desfecho registrada no período.
+                        Nenhum procedimento cirúrgico ou castração registrado no período selecionado.
                       </td>
                     </tr>
                   )}
                 </tbody>
               </table>
+              {totalPages > 1 && (
+                <div className="no-print px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                  <span>Mostrando {(safePage - 1) * ITEMS_PER_PAGE + 1}–{Math.min(safePage * ITEMS_PER_PAGE, total)} de {total} cirurgias</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setTablePage(Math.max(1, safePage - 1))}
+                      disabled={safePage <= 1}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      <ChevronLeft size={14} /> Anterior
+                    </button>
+                    <span className="font-bold text-slate-800">Página {safePage} de {totalPages}</span>
+                    <button
+                      onClick={() => setTablePage(Math.min(totalPages, safePage + 1))}
+                      disabled={safePage >= totalPages}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      Próxima <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-          </div>
-        )}
+          );
+        })()}
+
+        {/* ABA: ATENDIMENTOS VETERINÁRIOS */}
+        {activeTab === 'ATENDIMENTOS' && (() => {
+          const total = filteredRecords.length;
+          const totalPages = Math.max(1, Math.ceil(total / ITEMS_PER_PAGE));
+          const safePage = Math.min(tablePage, totalPages);
+          const pageRows = filteredRecords.slice((safePage - 1) * ITEMS_PER_PAGE, safePage * ITEMS_PER_PAGE);
+          return (
+            <div className="space-y-6">
+              {/* Cards quantitativos de suspeita/diagnóstico por atendimento */}
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="p-1.5 bg-blue-100 text-blue-800 rounded-lg">🩺</span>
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-800">
+                      Quantitativo por Resumo de Diagnóstico / Suspeita Preenchida
+                    </h4>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] font-semibold text-slate-500 bg-white px-2.5 py-1 rounded-full border border-slate-200 shadow-2xs">
+                      Total: <strong className="text-blue-900 font-extrabold">{total}</strong> atendimentos ({serviceCounts.animaisUnicosAtendidos} animais únicos)
+                    </span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5 pt-1">
+                  {Object.entries(serviceCounts.diagnosticoCounts).map(([diagName, count]: [string, number]) => {
+                    const percent = serviceCounts.totalAtendimentos > 0 ? Math.round((Number(count) / serviceCounts.totalAtendimentos) * 100) : 0;
+                    return (
+                      <div key={diagName} className="bg-white border border-slate-200 rounded-lg p-2.5 flex flex-col justify-between shadow-2xs">
+                        <span className="text-[11px] font-bold text-slate-700 truncate" title={diagName}>{diagName}</span>
+                        <div className="flex items-baseline justify-between mt-1">
+                          <span className="text-lg font-black text-slate-900">{count}</span>
+                          <span className="text-[10px] font-bold text-slate-400">{percent}%</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="text-[10px] text-slate-500 italic">
+                  * Contagem realizada com base no campo Resumo do Diagnóstico de cada atendimento registrado (contando ocorrências por atendimento, além do total de animais únicos atendidos).
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th className="p-4">Data / Hora</th>
+                      <th className="p-4">Animal</th>
+                      <th className="p-4">Conduta / Observações</th>
+                      <th className="p-4">Diagnóstico</th>
+                      <th className="p-4">Status Resultante</th>
+                      <th className="p-4">Receitas</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {pageRows.map(rec => (
+                      <tr key={rec.id} className="hover:bg-slate-50 transition-colors">
+                        <td className="p-4 font-bold text-slate-700 whitespace-nowrap">
+                          {formatSpDateTime(rec.dataAtendimento)}
+                        </td>
+                        <td className="p-4 font-bold text-slate-900">
+                          <div>{rec.animal?.nome || 'Sem vínculo'}</div>
+                          <div className="text-[10px] font-normal text-slate-500">
+                            {rec.animal ? (rec.animal.temTutor ? 'Externo (Com Tutor)' : 'Interno (Sem Tutor)') : 'Não classificado'}
+                          </div>
+                        </td>
+                        <td className="p-4 font-medium text-slate-600 max-w-xs truncate">
+                          {cleanRecordSummaryText(rec.tratamentoAmbulatorial || rec.observacoesGerais)}
+                        </td>
+                        <td className="p-4 font-medium text-slate-800 max-w-xs truncate">
+                          {rec.diagnosticoClinico || '-'}
+                        </td>
+                        <td className="p-4 font-bold text-teal-700">
+                          {rec.statusResultante || '-'}
+                        </td>
+                        <td className="p-4 font-medium text-slate-600">
+                          {rec.prescriptionsCount} medicamentos
+                        </td>
+                      </tr>
+                    ))}
+                    {total === 0 && (
+                      <tr>
+                        <td colSpan={6} className="p-8 text-center text-slate-400 italic">
+                          Nenhum atendimento veterinário realizado no período.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {totalPages > 1 && (
+                <div className="no-print px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                  <span>Mostrando {(safePage - 1) * ITEMS_PER_PAGE + 1}–{Math.min(safePage * ITEMS_PER_PAGE, total)} de {total} atendimentos</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setTablePage(Math.max(1, safePage - 1))}
+                      disabled={safePage <= 1}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      <ChevronLeft size={14} /> Anterior
+                    </button>
+                    <span className="font-bold text-slate-800">Página {safePage} de {totalPages}</span>
+                    <button
+                      onClick={() => setTablePage(Math.min(totalPages, safePage + 1))}
+                      disabled={safePage >= totalPages}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      Próxima <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* ABA: HISTÓRICO DE SAÍDAS / DESFECHOS */}
+        {activeTab === 'DESFECHOS' && (() => {
+          const total = filteredOutcomes.length;
+          const totalPages = Math.max(1, Math.ceil(total / ITEMS_PER_PAGE));
+          const safePage = Math.min(tablePage, totalPages);
+          const pageRows = filteredOutcomes.slice((safePage - 1) * ITEMS_PER_PAGE, safePage * ITEMS_PER_PAGE);
+          return (
+            <div className="space-y-4">
+              <div className="p-4 bg-slate-50 border-b border-slate-200 grid grid-cols-2 md:grid-cols-4 gap-4">
+                <div className="bg-white p-3 rounded-xl border border-slate-200">
+                  <div className="text-[10px] font-black uppercase text-slate-400">Total de Desfechos</div>
+                  <div className="text-xl font-black text-slate-900">{serviceCounts.totalDesfechos}</div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-emerald-200">
+                  <div className="text-[10px] font-black uppercase text-emerald-600">Adoções / Solturas</div>
+                  <div className="text-xl font-black text-emerald-800">{serviceCounts.adocoes + serviceCounts.solturas}</div>
+                  <div className="text-[10px] text-slate-500 font-semibold">❤️ {serviceCounts.adocoes} Adoções • 🌿 {serviceCounts.solturas} Solturas</div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-slate-300">
+                  <div className="text-[10px] font-black uppercase text-slate-600">Óbitos Totais</div>
+                  <div className="text-xl font-black text-slate-900">{serviceCounts.obitos}</div>
+                  <div className="text-[10px] text-slate-500 font-semibold">
+                    {serviceCounts.totalResgates > 0 ? `${Math.round((serviceCounts.obitos / serviceCounts.totalResgates) * 100)}% das entradas` : '0%'}
+                  </div>
+                </div>
+                <div className="bg-white p-3 rounded-xl border border-slate-300">
+                  <div className="text-[10px] font-black uppercase text-slate-600">Classificação dos Óbitos</div>
+                  <div className="text-xs font-bold text-slate-800 space-y-0.5 mt-1">
+                    <div>🌿 Óbito Natural: <span className="font-black text-slate-900">{serviceCounts.obitosNatural}</span></div>
+                    <div>✝️ Eutanásia: <span className="font-black text-slate-900">{serviceCounts.obitosEutanasia}</span></div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th className="p-4">Data</th>
+                      <th className="p-4">Animal</th>
+                      <th className="p-4">Status Anterior</th>
+                      <th className="p-4">Novo Status (Desfecho)</th>
+                      <th className="p-4">Causa / Detalhamento do Óbito</th>
+                      <th className="p-4">Origem / Responsável</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {pageRows.map(log => {
+                      const user = log.usuarioId ? usersById[log.usuarioId] : undefined;
+                      return (
+                        <tr key={log.id} className="hover:bg-slate-50 transition-colors">
+                          <td className="p-4 font-bold text-slate-700 whitespace-nowrap">
+                            {formatSpDateTime(log.dataAlteracao)}
+                          </td>
+                          <td className="p-4 font-bold text-slate-900">
+                            {log.animalNome}
+                          </td>
+                          <td className="p-4 font-medium text-slate-500">
+                            {log.statusAnterior || '-'}
+                          </td>
+                          <td className="p-4">
+                            <span className={`px-2.5 py-1 rounded font-extrabold text-[10px] uppercase border ${
+                              log.statusNovo === AnimalCondicao.ADOTADO ? 'bg-emerald-100 text-emerald-800 border-emerald-300' :
+                              log.statusNovo === AnimalCondicao.SOLTURA ? 'bg-teal-100 text-teal-800 border-teal-300' :
+                              log.statusNovo === AnimalCondicao.OBITO ? 'bg-slate-900 text-white border-slate-900' :
+                              'bg-slate-100 text-slate-800 border-slate-300'
+                            }`}>
+                              {log.statusNovo}
+                            </span>
+                          </td>
+                          <td className="p-4 font-semibold text-slate-700">
+                            {log.statusNovo === AnimalCondicao.OBITO ? (log.causaObito || '-') : '-'}
+                          </td>
+                          <td className="p-4 font-medium text-slate-600">
+                            {user?.name || (log.source === 'animal_outcome' ? 'Registro Oficial do Animal' : 'Sistema')}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {total === 0 && (
+                      <tr>
+                        <td colSpan={6} className="p-8 text-center text-slate-400 italic">
+                          Nenhum desfecho (adoção, soltura ou óbito) registrado no período.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {totalPages > 1 && (
+                <div className="no-print px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                  <span>Mostrando {(safePage - 1) * ITEMS_PER_PAGE + 1}–{Math.min(safePage * ITEMS_PER_PAGE, total)} de {total} desfechos</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setTablePage(Math.max(1, safePage - 1))}
+                      disabled={safePage <= 1}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      <ChevronLeft size={14} /> Anterior
+                    </button>
+                    <span className="font-bold text-slate-800">Página {safePage} de {totalPages}</span>
+                    <button
+                      onClick={() => setTablePage(Math.min(totalPages, safePage + 1))}
+                      disabled={safePage >= totalPages}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      Próxima <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* ABA: ACOMODAÇÕES E BAIAS */}
-        {activeTab === 'ACOMODACOES' && (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="p-4">Baia / Acomodação</th>
-                  <th className="p-4">Animal</th>
-                  <th className="p-4">Entrada</th>
-                  <th className="p-4">Saída / Liberação</th>
-                  <th className="p-4">Justificativa / Motivo</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {filteredOccupations.map(occ => {
-                  const animal = allAnimals.find(a => a.id === occ.animalId);
-                  const kennel = allKennels.find(k => k.id === occ.kennelId);
-                  return (
-                    <tr key={occ.id} className="hover:bg-slate-50 transition-colors">
-                      <td className="p-4 font-bold text-teal-800">
-                        {kennel?.name || occ.kennelId}
-                      </td>
-                      <td className="p-4 font-bold text-slate-900">
-                        {animal?.nome || 'Desconhecido'}
-                      </td>
-                      <td className="p-4 font-medium text-slate-600">
-                        {format(new Date(occ.entryDate), 'dd/MM/yyyy HH:mm')}
-                      </td>
-                      <td className="p-4 font-medium text-slate-600">
-                        {!isOccupationActive(occ) && occ.exitDate ? format(new Date(occ.exitDate), 'dd/MM/yyyy HH:mm') : <span className="text-emerald-600 font-bold">Ocupado Atualmente</span>}
-                      </td>
-                      <td className="p-4 font-medium text-slate-500 max-w-xs truncate">
-                        {occ.justification || '-'}
-                      </td>
+        {activeTab === 'ACOMODACOES' && (() => {
+          const total = filteredOccupations.length;
+          const totalPages = Math.max(1, Math.ceil(total / ITEMS_PER_PAGE));
+          const safePage = Math.min(tablePage, totalPages);
+          const pageRows = filteredOccupations.slice((safePage - 1) * ITEMS_PER_PAGE, safePage * ITEMS_PER_PAGE);
+          return (
+            <div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th className="p-4">Baia / Acomodação</th>
+                      <th className="p-4">Animal</th>
+                      <th className="p-4">Entrada</th>
+                      <th className="p-4">Saída / Liberação</th>
+                      <th className="p-4">Justificativa / Motivo</th>
                     </tr>
-                  );
-                })}
-                {filteredOccupations.length === 0 && (
-                  <tr>
-                    <td colSpan={5} className="p-8 text-center text-slate-400 italic">
-                      Nenhuma alocação ou desalocação de baia registrada no período.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {pageRows.map(occ => (
+                      <tr key={occ.id} className="hover:bg-slate-50 transition-colors">
+                        <td className="p-4 font-bold text-teal-800">
+                          {occ.kennelName}
+                        </td>
+                        <td className="p-4 font-bold text-slate-900">
+                          {occ.animalNome}
+                        </td>
+                        <td className="p-4 font-medium text-slate-600">
+                          {formatSpDateTime(occ.entryDate)}
+                        </td>
+                        <td className="p-4 font-medium text-slate-600">
+                          {occ.exitDate ? formatSpDateTime(occ.exitDate) : <span className="text-emerald-600 font-bold">Ocupado Atualmente</span>}
+                        </td>
+                        <td className="p-4 font-medium text-slate-500 max-w-xs truncate">
+                          {occ.justification || '-'}
+                        </td>
+                      </tr>
+                    ))}
+                    {total === 0 && (
+                      <tr>
+                        <td colSpan={5} className="p-8 text-center text-slate-400 italic">
+                          Nenhuma alocação ou desalocação de baia registrada no período.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {totalPages > 1 && (
+                <div className="no-print px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                  <span>Mostrando {(safePage - 1) * ITEMS_PER_PAGE + 1}–{Math.min(safePage * ITEMS_PER_PAGE, total)} de {total} movimentações</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setTablePage(Math.max(1, safePage - 1))}
+                      disabled={safePage <= 1}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      <ChevronLeft size={14} /> Anterior
+                    </button>
+                    <span className="font-bold text-slate-800">Página {safePage} de {totalPages}</span>
+                    <button
+                      onClick={() => setTablePage(Math.min(totalPages, safePage + 1))}
+                      disabled={safePage >= totalPages}
+                      className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg font-bold disabled:opacity-40 flex items-center gap-1"
+                    >
+                      Próxima <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
       </div>
 
@@ -2082,7 +2324,7 @@ const ReportsPage: React.FC = () => {
           </div>
         </div>
         <div className="text-center text-[9px] text-slate-400 mt-12">
-          Relatório emitido automaticamente via SISBEM - Sistema Integrado de Bem-Estar Animal em {format(new Date(), "dd/MM/yyyy 'às' HH:mm:ss")}.
+          Relatório emitido automaticamente via SISBEM - Sistema Integrado de Bem-Estar Animal em {formatSpDateTime(new Date())} (America/Sao_Paulo).
         </div>
       </div>
 
@@ -2133,7 +2375,7 @@ const ReportsPage: React.FC = () => {
                 <div className="text-right border-l-2 border-slate-300 pl-4">
                   <div className="text-[10px] font-bold text-slate-400 uppercase">Documento Oficial</div>
                   <div className="text-sm font-black text-slate-900">{periodBadge}</div>
-                  <div className="text-[10px] text-slate-500">Emissão: {format(new Date(), "dd/MM/yyyy 'às' HH:mm")}</div>
+                  <div className="text-[10px] text-slate-500">Emissão: {formatSpDateTime(new Date())}</div>
                 </div>
               </div>
 
@@ -2158,7 +2400,7 @@ const ReportsPage: React.FC = () => {
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
                   <div className="text-[9px] font-extrabold text-slate-400 uppercase">Atendimentos Vet</div>
                   <div className="text-xl font-black text-slate-900 mt-0.5">{metrics.totalAtendimentos}</div>
-                  <div className="text-[9px] text-slate-500 font-medium">🏠 {metrics.atendimentosInternos} • 👤 {metrics.atendimentosExternos}</div>
+                  <div className="text-[9px] text-slate-500 font-medium">🏠 {metrics.atendimentosInternos} • 👤 {metrics.atendimentosExternos} • 🐾 {metrics.animaisUnicosAtendidos} únicos</div>
                 </div>
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
                   <div className="text-[9px] font-extrabold text-slate-400 uppercase">Adoções / Saídas</div>
@@ -2244,7 +2486,12 @@ const ReportsPage: React.FC = () => {
                       <tr className="bg-slate-50">
                         <td className="p-2 border border-slate-300 font-bold">Total Geral de Cirurgias Realizadas</td>
                         <td className="p-2 border border-slate-300 font-bold text-right text-slate-900">{serviceCounts.totalCirurgiasRealizadas}</td>
-                        <td className="p-2 border border-slate-300 text-right font-bold text-slate-700">100% das cirurgias</td>
+                        <td className="p-2 border border-slate-300 text-right font-bold text-slate-700">100% das realizadas</td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-slate-300 pl-4">↳ Agendadas / Em Preparo | Canceladas</td>
+                        <td className="p-2 border border-slate-300 text-right font-bold text-slate-700">{serviceCounts.cirurgiasAgendadas} / {serviceCounts.cirurgiasCanceladas}</td>
+                        <td className="p-2 border border-slate-300 text-right text-slate-600">Fila cirúrgica / Canceladas</td>
                       </tr>
 
                       {/* Atendimentos */}
@@ -2257,6 +2504,11 @@ const ReportsPage: React.FC = () => {
                         <td className="p-2 border border-slate-300 text-right font-bold text-blue-700">100% dos atendimentos</td>
                       </tr>
                       <tr>
+                        <td className="p-2 border border-slate-300 pl-4">↳ Animais Únicos Atendidos no Período</td>
+                        <td className="p-2 border border-slate-300 text-right font-bold text-blue-800">{serviceCounts.animaisUnicosAtendidos}</td>
+                        <td className="p-2 border border-slate-300 text-right text-slate-600">Pacientes distintos</td>
+                      </tr>
+                      <tr>
                         <td className="p-2 border border-slate-300 pl-4">↳ Atendimentos a Animais Internos (Sem Tutor)</td>
                         <td className="p-2 border border-slate-300 text-right font-bold">{serviceCounts.atendimentosInternos}</td>
                         <td className="p-2 border border-slate-300 text-right text-slate-600">{serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.atendimentosInternos/serviceCounts.totalAtendimentos)*100) : 0}%</td>
@@ -2266,6 +2518,20 @@ const ReportsPage: React.FC = () => {
                         <td className="p-2 border border-slate-300 text-right font-bold text-indigo-700">{serviceCounts.atendimentosExternos}</td>
                         <td className="p-2 border border-slate-300 text-right text-indigo-700">{serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.atendimentosExternos/serviceCounts.totalAtendimentos)*100) : 0}%</td>
                       </tr>
+                      {serviceCounts.atendimentosInstitucionais > 0 && (
+                        <tr>
+                          <td className="p-2 border border-slate-300 pl-4">↳ Encaminhamentos Institucionais (ONG / Órgão Público)</td>
+                          <td className="p-2 border border-slate-300 text-right font-bold">{serviceCounts.atendimentosInstitucionais}</td>
+                          <td className="p-2 border border-slate-300 text-right text-slate-600">Solicitante institucional</td>
+                        </tr>
+                      )}
+                      {serviceCounts.atendimentosSemVinculo > 0 && (
+                        <tr>
+                          <td className="p-2 border border-slate-300 pl-4 text-amber-800">↳ Atendimentos Sem Vínculo de Animal</td>
+                          <td className="p-2 border border-slate-300 text-right font-bold text-amber-800">{serviceCounts.atendimentosSemVinculo}</td>
+                          <td className="p-2 border border-slate-300 text-right text-amber-700">Não classificados</td>
+                        </tr>
+                      )}
                       <tr className="bg-slate-50 font-semibold text-[10px] uppercase">
                         <td colSpan={3} className="p-1.5 pl-4 border border-slate-300 text-slate-700">
                           ↳ Quantitativo por Resumo de Diagnóstico / Suspeita Preenchida (Por Atendimento)
@@ -2283,7 +2549,7 @@ const ReportsPage: React.FC = () => {
 
                       {/* Desfechos */}
                       <tr className="bg-slate-100 font-bold">
-                        <td colSpan={3} className="p-2 border border-slate-300 text-emerald-900">4. DESFECHOS E DESTITUIÇÕES</td>
+                        <td colSpan={3} className="p-2 border border-slate-300 text-emerald-900">4. DESFECHOS E DESTINAÇÕES</td>
                       </tr>
                       <tr>
                         <td className="p-2 border border-slate-300 font-bold">Adoções Concluídas</td>
@@ -2294,6 +2560,16 @@ const ReportsPage: React.FC = () => {
                         <td className="p-2 border border-slate-300 pl-4">↳ Solturas e Devoluções</td>
                         <td className="p-2 border border-slate-300 text-right font-bold text-teal-700">{serviceCounts.solturas}</td>
                         <td className="p-2 border border-slate-300 text-right text-slate-600">{serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.solturas/serviceCounts.totalResgates)*100) : 0}% das entradas</td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-slate-300 pl-4">↳ Altas Clínicas (Ambulatoriais)</td>
+                        <td className="p-2 border border-slate-300 text-right font-bold">{serviceCounts.altasClinicas}</td>
+                        <td className="p-2 border border-slate-300 text-right text-slate-600">{serviceCounts.totalAtendimentos > 0 ? Math.round((serviceCounts.altasClinicas/serviceCounts.totalAtendimentos)*100) : 0}% dos atendimentos</td>
+                      </tr>
+                      <tr>
+                        <td className="p-2 border border-slate-300 pl-4">↳ Altas de Internação (Saídas de Baia)</td>
+                        <td className="p-2 border border-slate-300 text-right font-bold">{serviceCounts.altasInternacao}</td>
+                        <td className="p-2 border border-slate-300 text-right text-slate-600">{serviceCounts.totalResgates > 0 ? Math.round((serviceCounts.altasInternacao/serviceCounts.totalResgates)*100) : 0}% das entradas</td>
                       </tr>
                       <tr>
                         <td className="p-2 border border-slate-300 font-bold">Total de Óbitos Registrados</td>
@@ -2337,8 +2613,8 @@ const ReportsPage: React.FC = () => {
                             <td className="p-2 border border-slate-200 font-bold">{a.nome}</td>
                             <td className="p-2 border border-slate-200">{a.especie} • {a.porte}</td>
                             <td className="p-2 border border-slate-200">{a.temTutor ? 'Com Tutor' : 'Sem Tutor (Interno)'}</td>
-                            <td className="p-2 border border-slate-200">{a.dataResgate ? format(new Date(a.dataResgate), 'dd/MM/yyyy') : '-'}</td>
-                            <td className="p-2 border border-slate-200">{a.solicitante?.nomeCompleto || 'Direto'}</td>
+                            <td className="p-2 border border-slate-200">{formatSpDate(a.dataResgate)}</td>
+                            <td className="p-2 border border-slate-200">{a.solicitanteNome || 'Direto'}</td>
                             <td className="p-2 border border-slate-200 font-bold">{a.condicao}</td>
                           </tr>
                         ))}
@@ -2367,14 +2643,20 @@ const ReportsPage: React.FC = () => {
                       </thead>
                       <tbody className="divide-y divide-slate-200 text-[11px]">
                         {filteredCirurgias.map(c => {
-                          const animal = allAnimals.find(a => a.id === c.animalId);
+                          const animal = c.animal;
+                          const dateRef = isRealizedSurgeryStatus(c.status) ? (c.dataRealizacao || c.dataAgendada) : c.dataAgendada;
+                          const vetNome =
+                            c.realizadaPorNome ||
+                            c.veterinarioResponsavelNome ||
+                            (c.veterinarioResponsavelId ? usersById[c.veterinarioResponsavelId]?.name : undefined) ||
+                            '-';
                           return (
                             <tr key={c.id}>
-                              <td className="p-2 border border-slate-200 font-semibold">{c.dataAgendamento ? format(new Date(c.dataAgendamento), 'dd/MM/yyyy') : '-'}</td>
-                              <td className="p-2 border border-slate-200 font-bold">{animal?.nome || c.animalNome}</td>
+                              <td className="p-2 border border-slate-200 font-semibold">{formatSpDate(dateRef)}</td>
+                              <td className="p-2 border border-slate-200 font-bold">{animal?.nome || 'Paciente'}</td>
                               <td className="p-2 border border-slate-200">{animal?.especie || '-'} • {animal?.sexo || '-'}</td>
-                              <td className="p-2 border border-slate-200 font-bold text-pink-900">{c.tipoCirurgia}</td>
-                              <td className="p-2 border border-slate-200">{c.veterinarioResponsavel || '-'}</td>
+                              <td className="p-2 border border-slate-200 font-bold text-pink-900">{c.tipoCirurgia || '-'}</td>
+                              <td className="p-2 border border-slate-200">{vetNome}</td>
                               <td className="p-2 border border-slate-200 font-bold">{c.status}</td>
                             </tr>
                           );
@@ -2389,7 +2671,7 @@ const ReportsPage: React.FC = () => {
                   {/* Tabela 3: Atendimentos */}
                   <div className="space-y-2">
                     <h3 className="text-xs font-black uppercase tracking-wider text-slate-800 border-b border-slate-200 pb-2">
-                      3. Atendimentos Veterinários ({filteredRecords.length})
+                      3. Atendimentos Veterinários ({filteredRecords.length} atendimentos • {serviceCounts.animaisUnicosAtendidos} animais únicos)
                     </h3>
                     
                     <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-2 mb-3">
@@ -2421,26 +2703,90 @@ const ReportsPage: React.FC = () => {
                         <tr>
                           <th className="p-2 border border-slate-200">Data/Hora</th>
                           <th className="p-2 border border-slate-200">Animal</th>
-                          <th className="p-2 border border-slate-200">Anamnese / Queixa</th>
+                          <th className="p-2 border border-slate-200">Conduta / Observações</th>
                           <th className="p-2 border border-slate-200">Diagnóstico</th>
-                          <th className="p-2 border border-slate-200">Status Recomendado</th>
+                          <th className="p-2 border border-slate-200">Status Resultante</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 text-[11px]">
-                        {filteredRecords.map(r => {
-                          const animal = allAnimals.find(a => a.id === r.animalId);
+                        {filteredRecords.map(r => (
+                          <tr key={r.id}>
+                            <td className="p-2 border border-slate-200 font-semibold">{formatSpDateTime(r.dataAtendimento)}</td>
+                            <td className="p-2 border border-slate-200 font-bold">{r.animal?.nome || 'Sem vínculo'}</td>
+                            <td className="p-2 border border-slate-200">{cleanRecordSummaryText(r.tratamentoAmbulatorial || r.observacoesGerais)}</td>
+                            <td className="p-2 border border-slate-200">{r.diagnosticoClinico || '-'}</td>
+                            <td className="p-2 border border-slate-200 font-bold">{r.statusResultante || '-'}</td>
+                          </tr>
+                        ))}
+                        {filteredRecords.length === 0 && (
+                          <tr><td colSpan={5} className="p-4 text-center italic text-slate-400">Nenhum atendimento no período.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Tabela 4: Desfechos Oficiais */}
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-black uppercase tracking-wider text-slate-800 border-b border-slate-200 pb-2">
+                      4. Histórico de Desfechos e Saídas ({filteredOutcomes.length})
+                    </h3>
+                    <table className="w-full text-left border-collapse border border-slate-200 text-xs">
+                      <thead className="bg-slate-100 text-[10px] font-extrabold uppercase text-slate-600">
+                        <tr>
+                          <th className="p-2 border border-slate-200">Data</th>
+                          <th className="p-2 border border-slate-200">Animal</th>
+                          <th className="p-2 border border-slate-200">Status Anterior</th>
+                          <th className="p-2 border border-slate-200">Desfecho</th>
+                          <th className="p-2 border border-slate-200">Responsável</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 text-[11px]">
+                        {filteredOutcomes.map(l => {
+                          const user = l.usuarioId ? usersById[l.usuarioId] : undefined;
                           return (
-                            <tr key={r.id}>
-                              <td className="p-2 border border-slate-200 font-semibold">{format(new Date(r.dataAtendimento), 'dd/MM/yyyy HH:mm')}</td>
-                              <td className="p-2 border border-slate-200 font-bold">{animal?.nome || 'Desconhecido'}</td>
-                              <td className="p-2 border border-slate-200">{r.procedimentoOuAnamnese || '-'}</td>
-                              <td className="p-2 border border-slate-200">{r.diagnosticoClinico || r.diagnosticoProcedimentos || '-'}</td>
-                              <td className="p-2 border border-slate-200 font-bold">{r.recommendedCondicao || '-'}</td>
+                            <tr key={l.id}>
+                              <td className="p-2 border border-slate-200 font-semibold">{formatSpDateTime(l.dataAlteracao)}</td>
+                              <td className="p-2 border border-slate-200 font-bold">{l.animalNome}</td>
+                              <td className="p-2 border border-slate-200">{l.statusAnterior || '-'}</td>
+                              <td className="p-2 border border-slate-200 font-bold">{l.statusNovo}</td>
+                              <td className="p-2 border border-slate-200">{user?.name || (l.source === 'animal_outcome' ? 'Registro Oficial do Animal' : 'Sistema')}</td>
                             </tr>
                           );
                         })}
-                        {filteredRecords.length === 0 && (
-                          <tr><td colSpan={5} className="p-4 text-center italic text-slate-400">Nenhum atendimento no período.</td></tr>
+                        {filteredOutcomes.length === 0 && (
+                          <tr><td colSpan={5} className="p-4 text-center italic text-slate-400">Nenhum desfecho registrado no período.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Tabela 5: Acomodações e Baias */}
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-black uppercase tracking-wider text-slate-800 border-b border-slate-200 pb-2">
+                      5. Movimentação de Baias e Acomodações ({filteredOccupations.length})
+                    </h3>
+                    <table className="w-full text-left border-collapse border border-slate-200 text-xs">
+                      <thead className="bg-slate-100 text-[10px] font-extrabold uppercase text-slate-600">
+                        <tr>
+                          <th className="p-2 border border-slate-200">Baia</th>
+                          <th className="p-2 border border-slate-200">Animal</th>
+                          <th className="p-2 border border-slate-200">Entrada</th>
+                          <th className="p-2 border border-slate-200">Saída</th>
+                          <th className="p-2 border border-slate-200">Justificativa</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 text-[11px]">
+                        {filteredOccupations.map(o => (
+                          <tr key={o.id}>
+                            <td className="p-2 border border-slate-200 font-bold">{o.kennelName}</td>
+                            <td className="p-2 border border-slate-200 font-bold">{o.animalNome}</td>
+                            <td className="p-2 border border-slate-200">{formatSpDateTime(o.entryDate)}</td>
+                            <td className="p-2 border border-slate-200">{o.exitDate ? formatSpDateTime(o.exitDate) : 'Ocupado Atualmente'}</td>
+                            <td className="p-2 border border-slate-200">{o.justification || '-'}</td>
+                          </tr>
+                        ))}
+                        {filteredOccupations.length === 0 && (
+                          <tr><td colSpan={5} className="p-4 text-center italic text-slate-400">Nenhuma movimentação de baia no período.</td></tr>
                         )}
                       </tbody>
                     </table>
