@@ -583,7 +583,10 @@ export function mapSupabaseToUser(row: any): any {
 // OPERAÇÕES INDIVIDUAIS DE SINCRONIZAÇÃO (Pushes em tempo real)
 // ==============================================================================
 
-export async function syncAnimalToSupabase(animal: Animal) {
+export async function syncAnimalToSupabase(
+  animal: Animal,
+  options?: { preserveRemoteCondicao?: boolean }
+) {
   try {
     let validSolId: string | null = cleanString(animal.solicitanteId);
     let validTutorId: string | null = cleanString(animal.tutorId);
@@ -682,15 +685,50 @@ export async function syncAnimalToSupabase(animal: Animal) {
       data_internacao: cleanString(animal.dataInternacao),
     };
 
-    const { error } = await supabase.from('animals').upsert([payload]);
-    if (error) {
-      console.error('Supabase syncAnimal error:', error.message, error);
-      return false;
+    let syncedAnimal = animal;
+
+    if (options?.preserveRemoteCondicao && animal.id) {
+      const { data: existingRow, error: fetchErr } = await supabase
+        .from('animals')
+        .select('id, condicao')
+        .eq('id', animal.id)
+        .maybeSingle();
+
+      if (fetchErr) {
+        console.error('Supabase syncAnimal fetch error:', fetchErr.message, fetchErr);
+        return false;
+      }
+
+      if (existingRow) {
+        const { condicao: _ignoredCondicao, ...cadastralPayload } = payload;
+        const { error: updErr } = await supabase
+          .from('animals')
+          .update(cadastralPayload)
+          .eq('id', animal.id);
+
+        if (updErr) {
+          console.error('Supabase syncAnimal update error:', updErr.message, updErr);
+          return false;
+        }
+        syncedAnimal = { ...animal, condicao: existingRow.condicao as AnimalCondicao };
+      } else {
+        const { error } = await supabase.from('animals').upsert([payload]);
+        if (error) {
+          console.error('Supabase syncAnimal error:', error.message, error);
+          return false;
+        }
+      }
+    } else {
+      const { error } = await supabase.from('animals').upsert([payload]);
+      if (error) {
+        console.error('Supabase syncAnimal error:', error.message, error);
+        return false;
+      }
     }
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('sisbem-animals-changed', {
-        detail: { action: 'saved', animal }
+        detail: { action: 'saved', animal: syncedAnimal }
       }));
     }
 
@@ -848,13 +886,13 @@ export async function deleteSurgeryFromSupabase(id: string) {
   }
 }
 
-export async function syncRecordToSupabase(record: ClinicalRecord) {
+export async function syncRecordToSupabaseDetailed(record: ClinicalRecord): Promise<{ success: boolean; error?: string }> {
   try {
     const payload = mapRecordToSupabase(record);
     const { error } = await supabase.from('clinical_records').upsert([payload]);
     if (error) {
       console.warn('Supabase syncRecord error:', error.message);
-      return false;
+      return { success: false, error: error.message };
     }
 
     // Sincroniza prescrições vinculadas ao prontuário
@@ -921,10 +959,15 @@ export async function syncRecordToSupabase(record: ClinicalRecord) {
       }
     }
 
-    return true;
-  } catch (err) {
-    return false;
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Falha de comunicação ao gravar prontuário no Supabase.' };
   }
+}
+
+export async function syncRecordToSupabase(record: ClinicalRecord) {
+  const res = await syncRecordToSupabaseDetailed(record);
+  return res.success;
 }
 
 export async function deleteRecordFromSupabase(id: string) {
@@ -1591,7 +1634,8 @@ export async function syncAllLocalDataToSupabase(dbInstance: any): Promise<{
       // Ignore
     }
 
-    // 5. Animais
+    // 5. Animais: PROTEÇÃO ESTRITA — Nunca sobrescreve animais já existentes no Supabase (especialmente animals.condicao).
+    // Apenas envia registros genuinamente inéditos que ainda não existam no banco oficial.
     const { data: remoteSol } = await supabase.from('solicitantes').select('id');
     const existingSolIds = new Set([
       ...localSol.map(s => s.id),
@@ -1603,57 +1647,92 @@ export async function syncAllLocalDataToSupabase(dbInstance: any): Promise<{
       ...(remoteTut || []).map((t: any) => t.id)
     ]);
     const localAnimals: Animal[] = dbInstance.getAnimals() || [];
-    
+    let remoteAnimalIdSet = new Set<string>();
+
     if (localAnimals.length > 0) {
-      const payload = localAnimals.map(a => mapAnimalToSupabase(a, existingUserIds, existingSolIds, existingTutorIds));
-      const { error } = await supabase.from('animals').upsert(payload);
-      if (error) {
-        errors.push(`Animais: ${error.message}`);
+      const { data: remoteAnimalIds, error: remIdErr } = await supabase.from('animals').select('id');
+      if (remIdErr) {
+        errors.push(`Animais (consulta prévia): ${remIdErr.message}`);
       } else {
-        counts.animals = localAnimals.length;
-      }
-    }
-
-    // 6. Ocupações de Baias
-    const localOcc: KennelOccupation[] = dbInstance.getOccupations() || [];
-    if (localOcc.length > 0 && counts.animals > 0) {
-      const validOcc = localOcc.filter(o => localAnimals.some(a => a.id === o.animalId));
-      if (validOcc.length > 0) {
-        const payload = validOcc.map(mapOccupationToSupabase);
-        const { error } = await supabase.from('kennel_occupations').upsert(payload);
-        if (error) errors.push(`Ocupações: ${error.message}`);
-        else counts.occupations = validOcc.length;
-      }
-    }
-
-    // 7. Cirurgias (se houver usuário criador válido no Supabase)
-    const localCirurgias: AgendamentoCirurgia[] = dbInstance.getCirurgias() || [];
-    if (localCirurgias.length > 0 && counts.animals > 0) {
-      const validCirurgias = localCirurgias.filter(c => localAnimals.some(a => a.id === c.animalId));
-      if (validCirurgias.length > 0) {
-        const payload = validCirurgias.map(c => mapSurgeryToSupabase(c, existingUserIds));
-        const { error } = await supabase.from('surgeries').upsert(payload);
-        if (error) {
-          console.warn('Aviso Cirurgias no Supabase:', error.message);
-          errors.push(`Cirurgias: ${error.message}`);
-        } else {
-          counts.surgeries = validCirurgias.length;
+        remoteAnimalIdSet = new Set((remoteAnimalIds || []).map((r: any) => r.id));
+        const newAnimalsOnly = localAnimals.filter(a => a.id && !remoteAnimalIdSet.has(a.id));
+        if (newAnimalsOnly.length > 0) {
+          const payload = newAnimalsOnly.map(a => mapAnimalToSupabase(a, existingUserIds, existingSolIds, existingTutorIds));
+          const { error } = await supabase.from('animals').insert(payload);
+          if (error) {
+            errors.push(`Animais: ${error.message}`);
+          } else {
+            counts.animals = newAnimalsOnly.length;
+            newAnimalsOnly.forEach(a => remoteAnimalIdSet.add(a.id));
+          }
         }
       }
     }
 
-    // 8. Prontuários Clínicos
+    // 6. Ocupações de Baias (apenas ocupações inéditas para animais existentes no Supabase)
+    const localOcc: KennelOccupation[] = dbInstance.getOccupations() || [];
+    if (localOcc.length > 0) {
+      const { data: remOccIds, error: remOccErr } = await supabase.from('kennel_occupations').select('id');
+      if (!remOccErr) {
+        const remoteOccSet = new Set((remOccIds || []).map((o: any) => o.id));
+        const validOcc = localOcc.filter(o =>
+          o.id &&
+          !remoteOccSet.has(o.id) &&
+          (remoteAnimalIdSet.has(o.animalId) || localAnimals.some(a => a.id === o.animalId))
+        );
+        if (validOcc.length > 0) {
+          const payload = validOcc.map(mapOccupationToSupabase);
+          const { error } = await supabase.from('kennel_occupations').insert(payload);
+          if (error) errors.push(`Ocupações: ${error.message}`);
+          else counts.occupations = validOcc.length;
+        }
+      }
+    }
+
+    // 7. Cirurgias (apenas agendamentos inéditos)
+    const localCirurgias: AgendamentoCirurgia[] = dbInstance.getCirurgias() || [];
+    if (localCirurgias.length > 0) {
+      const { data: remSurgIds, error: remSurgErr } = await supabase.from('surgeries').select('id');
+      if (!remSurgErr) {
+        const remoteSurgSet = new Set((remSurgIds || []).map((s: any) => s.id));
+        const validCirurgias = localCirurgias.filter(c =>
+          c.id &&
+          !remoteSurgSet.has(c.id) &&
+          (remoteAnimalIdSet.has(c.animalId) || localAnimals.some(a => a.id === c.animalId))
+        );
+        if (validCirurgias.length > 0) {
+          const payload = validCirurgias.map(c => mapSurgeryToSupabase(c, existingUserIds));
+          const { error } = await supabase.from('surgeries').insert(payload);
+          if (error) {
+            console.warn('Aviso Cirurgias no Supabase:', error.message);
+            errors.push(`Cirurgias: ${error.message}`);
+          } else {
+            counts.surgeries = validCirurgias.length;
+          }
+        }
+      }
+    }
+
+    // 8. Prontuários Clínicos (apenas prontuários inéditos — nunca sobrescreve histórico oficial)
     const localRecords: ClinicalRecord[] = dbInstance.getRecords() || [];
-    if (localRecords.length > 0 && counts.animals > 0) {
-      const validRecords = localRecords.filter(r => localAnimals.some(a => a.id === r.animalId));
-      if (validRecords.length > 0) {
-        const payload = validRecords.map(r => mapRecordToSupabase(r, existingUserIds));
-        const { error } = await supabase.from('clinical_records').upsert(payload);
-        if (error) {
-          console.warn('Aviso Prontuários no Supabase:', error.message);
-          errors.push(`Prontuários: ${error.message}`);
-        } else {
-          counts.records = validRecords.length;
+    if (localRecords.length > 0) {
+      const { data: remRecIds, error: remRecErr } = await supabase.from('clinical_records').select('id');
+      if (!remRecErr) {
+        const remoteRecSet = new Set((remRecIds || []).map((r: any) => r.id));
+        const validRecords = localRecords.filter(r =>
+          r.id &&
+          !remoteRecSet.has(r.id) &&
+          (remoteAnimalIdSet.has(r.animalId) || localAnimals.some(a => a.id === r.animalId))
+        );
+        if (validRecords.length > 0) {
+          const payload = validRecords.map(r => mapRecordToSupabase(r, existingUserIds));
+          const { error } = await supabase.from('clinical_records').insert(payload);
+          if (error) {
+            console.warn('Aviso Prontuários no Supabase:', error.message);
+            errors.push(`Prontuários: ${error.message}`);
+          } else {
+            counts.records = validRecords.length;
+          }
         }
       }
     }
@@ -1837,29 +1916,65 @@ export async function pullFromSupabaseToLocal(
         moduleCacheTimestamps.tutores = now;
       }
 
-      // 3. Animais (Cache local leve: apenas 30 mais recentes, sem Base64 no localStorage)
+      // 3. Animais (Cache local leve: ativos na fila/atendimento + 50 mais recentes, sem Base64 e sem manter registros antigos obsoletos)
       if (shouldSync('animals')) {
-        const { data: remAnimals, error: animErr } = await supabase
-          .from('animals')
-          .select('id, nome, peso, idade, cor_pelagem, especie, raca, porte, sexo, castrado, microchipado, numero_microchip, tem_tutor, local_resgate, data_resgate, motivo, data_cadastro, usuario_responsavel_id, solicitante_id, tutor_id, condicao, resgate_samuvet, responsavel_samuvet, data_obito, causa_obito, data_soltura, local_soltura, data_adocao, adotante_nome, adotante_cpf, adotante_telefone, necessita_internacao, tipo_acomodacao_sugerida, justificativa_internacao, data_internacao')
-          .order('data_cadastro', { ascending: false })
-          .limit(50);
+        const ANIMAL_CACHE_COLUMNS = 'id, nome, peso, idade, cor_pelagem, especie, raca, porte, sexo, castrado, microchipado, numero_microchip, tem_tutor, local_resgate, data_resgate, motivo, data_cadastro, usuario_responsavel_id, solicitante_id, tutor_id, condicao, resgate_samuvet, responsavel_samuvet, data_obito, causa_obito, data_soltura, local_soltura, data_adocao, adotante_nome, adotante_cpf, adotante_telefone, necessita_internacao, tipo_acomodacao_sugerida, justificativa_internacao, data_internacao';
 
-        if (!animErr && remAnimals && remAnimals.length > 0) {
-          const mapped = remAnimals.map(mapSupabaseToAnimal);
-          const localAnimals: Animal[] = (dbInstance && typeof dbInstance.getAnimals === 'function')
-            ? dbInstance.getAnimals()
-            : JSON.parse(localStorage.getItem('sisbem_animals') || '[]');
+        const [recentRes, activeQueueRes] = await Promise.all([
+          supabase
+            .from('animals')
+            .select(ANIMAL_CACHE_COLUMNS)
+            .order('data_cadastro', { ascending: false })
+            .limit(50),
+          supabase
+            .from('animals')
+            .select(ANIMAL_CACHE_COLUMNS)
+            .in('condicao', ['Acolhido', 'Aguardando Atendimento', 'Em Atendimento'])
+            .order('data_cadastro', { ascending: false })
+            .limit(150),
+        ]);
+
+        const remRecent = recentRes.data;
+        const animErr = recentRes.error;
+        const remActive = activeQueueRes.data;
+        const activeErr = activeQueueRes.error;
+
+        if (!animErr && remRecent) {
+          const mappedRecent = remRecent.map(mapSupabaseToAnimal);
+          const mappedActive = (!activeErr && remActive) ? remActive.map(mapSupabaseToAnimal) : [];
+
           const animMap = new Map<string, Animal>();
-          localAnimals.forEach((a: Animal) => animMap.set(a.id, a));
-          mapped.forEach((a: Animal) => animMap.set(a.id, a));
-          const merged = Array.from(animMap.values());
-          safeSetLocalAnimals(merged);
-          syncedCounts.animals = merged.length;
+          // Prioriza ativos da fila/atendimento no início do cache para garantir presença dentro do limite local
+          mappedActive.forEach((a: Animal) => animMap.set(a.id, a));
+          mappedRecent.forEach((a: Animal) => {
+            if (!animMap.has(a.id)) {
+              animMap.set(a.id, a);
+            }
+          });
+
+          // Se a consulta da fila falhou parcialmente, remove ao menos registros locais antigos em fila que não vieram nos recentes
+          if (activeErr) {
+            const localAnimals: Animal[] = (dbInstance && typeof dbInstance.getAnimals === 'function')
+              ? dbInstance.getAnimals()
+              : JSON.parse(localStorage.getItem('sisbem_animals') || '[]');
+            const recentIds = new Set(mappedRecent.map((a: Animal) => a.id));
+            localAnimals.forEach((a: Animal) => {
+              const isQueueState = a.condicao === AnimalCondicao.ACOLHIDO ||
+                a.condicao === AnimalCondicao.AGUARDANDO_ATENDIMENTO ||
+                a.condicao === AnimalCondicao.EM_ATENDIMENTO;
+              if (!recentIds.has(a.id) && !isQueueState && !animMap.has(a.id)) {
+                animMap.set(a.id, a);
+              }
+            });
+          }
+
+          const freshMerged = Array.from(animMap.values());
+          safeSetLocalAnimals(freshMerged);
+          syncedCounts.animals = freshMerged.length;
 
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('sisbem-animals-changed', {
-              detail: { source: 'supabase-pull', count: mapped.length }
+              detail: { source: 'supabase-pull', count: freshMerged.length }
             }));
           }
         }

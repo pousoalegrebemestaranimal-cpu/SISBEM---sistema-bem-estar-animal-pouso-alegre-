@@ -1658,7 +1658,7 @@ export const db = {
     db.releaseAnimalFromKennel(animalId, releaseJustification);
   },
 
-  saveAnimal: (animalData: Partial<Animal>, personaData: Partial<Solicitante | Tutor> | null, userId: string) => {
+  saveAnimal: (animalData: Partial<Animal>, personaData: Partial<Solicitante | Tutor> | null, userId: string, options?: { skipRemoteSync?: boolean }) => {
     const animals = db.getAnimals();
     const solicitantes = db.getSolicitantes();
     const tutores = db.getTutores();
@@ -1690,7 +1690,9 @@ export const db = {
           };
           tutores.push(newTutor);
           tutorId = newTutor.id;
-          syncTutorToSupabase(newTutor).catch(err => console.warn('Supabase syncTutor:', err));
+          if (!options?.skipRemoteSync) {
+            syncTutorToSupabase(newTutor).catch(err => console.warn('Supabase syncTutor:', err));
+          }
         } else {
           tutores[tutorIdx] = { 
             ...tutores[tutorIdx], 
@@ -1702,7 +1704,9 @@ export const db = {
             documentoCadUnico: tutorPersona.documentoCadUnico || tutores[tutorIdx].documentoCadUnico
           };
           tutorId = tutores[tutorIdx].id;
-          syncTutorToSupabase(tutores[tutorIdx]).catch(err => console.warn('Supabase syncTutor:', err));
+          if (!options?.skipRemoteSync) {
+            syncTutorToSupabase(tutores[tutorIdx]).catch(err => console.warn('Supabase syncTutor:', err));
+          }
         }
         safeSetLocalTutores(tutores);
       } else {
@@ -1732,7 +1736,9 @@ export const db = {
           };
           solicitantes.push(newSol);
           solicitanteId = newSol.id;
-          syncSolicitanteToSupabase(newSol).catch(err => console.warn('Supabase syncSol:', err));
+          if (!options?.skipRemoteSync) {
+            syncSolicitanteToSupabase(newSol).catch(err => console.warn('Supabase syncSol:', err));
+          }
         } else {
           solicitantes[solicitanteIdx] = {
             ...solicitantes[solicitanteIdx],
@@ -1745,7 +1751,9 @@ export const db = {
             email: solPersona.email || solicitantes[solicitanteIdx].email
           };
           solicitanteId = solicitantes[solicitanteIdx].id;
-          syncSolicitanteToSupabase(solicitantes[solicitanteIdx]).catch(err => console.warn('Supabase syncSol:', err));
+          if (!options?.skipRemoteSync) {
+            syncSolicitanteToSupabase(solicitantes[solicitanteIdx]).catch(err => console.warn('Supabase syncSol:', err));
+          }
         }
         localStorage.setItem(KEYS.SOLICITANTES, JSON.stringify(solicitantes));
       }
@@ -1755,7 +1763,9 @@ export const db = {
         const solicitante = { id: crypto.randomUUID(), nomeCompleto: 'Solicitante Desconhecido', cpf: '000.000.000-00', telefone: '' };
         solicitantes.push(solicitante);
         solicitanteId = solicitante.id;
-        syncSolicitanteToSupabase(solicitante).catch(err => console.warn('Supabase syncSol:', err));
+        if (!options?.skipRemoteSync) {
+          syncSolicitanteToSupabase(solicitante).catch(err => console.warn('Supabase syncSol:', err));
+        }
       } else solicitanteId = solicitantes[unknownIdx].id;
       localStorage.setItem(KEYS.SOLICITANTES, JSON.stringify(solicitantes));
     }
@@ -1823,7 +1833,9 @@ export const db = {
       console.warn('[db.saveAnimal] Não foi possível persistir no localStorage (mantido em memória):', err);
     }
 
-    syncAnimalToSupabase(newAnimal).catch(err => console.warn('Supabase syncAnimal:', err));
+    if (!options?.skipRemoteSync) {
+      syncAnimalToSupabase(newAnimal).catch(err => console.warn('Supabase syncAnimal:', err));
+    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('sisbem-animals-changed', { detail: { animal: newAnimal } }));
     }
@@ -2192,7 +2204,7 @@ export const db = {
     deleteTutorFromSupabase(id).catch(err => console.warn('Supabase deleteTutor:', err));
   },
 
-  saveRecord: (record: Partial<ClinicalRecord>, vetId: string) => {
+  saveRecord: (record: Partial<ClinicalRecord>, vetId: string, options?: { skipRemoteSync?: boolean }) => {
     const records = db.getRecords();
     const animals = db.getAnimals();
     const logs = db.getStatusLogs();
@@ -2202,7 +2214,9 @@ export const db = {
     if (!animalId) throw new Error("ID do animal é obrigatório.");
 
     const animalIdx = animals.findIndex(a => a.id === animalId);
-    if (animalIdx === -1) throw new Error("Animal não encontrado.");
+    if (animalIdx === -1 && !options?.skipRemoteSync) {
+      throw new Error("Animal não encontrado.");
+    }
 
     const newRecord: ClinicalRecord = {
       ...record as ClinicalRecord,
@@ -2212,58 +2226,61 @@ export const db = {
       inativo: false
     };
 
-    if (record.statusResultante && record.statusResultante !== animals[animalIdx].condicao) {
-      logs.push({
-        id: crypto.randomUUID(),
-        animalId: animalId,
-        statusAnterior: animals[animalIdx].condicao,
-        statusNovo: record.statusResultante,
-        dataAlteracao: new Date().toISOString(),
-        usuarioId: vetId,
-        prontuarioId: recordId
-      });
-      
-      const updateData: Partial<Animal> = {
-        id: animalId,
-        condicao: record.statusResultante
-      };
-      
-      if (record.statusResultante === AnimalCondicao.OBITO) {
-        updateData.dataObito = record.dataObito;
-        updateData.causaObito = record.causaObito;
-      } else if (record.statusResultante === AnimalCondicao.SOLTURA) {
-        updateData.dataSoltura = record.dataSoltura;
-        updateData.localSoltura = record.localSoltura;
+    if (!options?.skipRemoteSync && animalIdx !== -1) {
+      if (record.statusResultante && record.statusResultante !== animals[animalIdx].condicao) {
+        logs.push({
+          id: crypto.randomUUID(),
+          animalId: animalId,
+          statusAnterior: animals[animalIdx].condicao,
+          statusNovo: record.statusResultante,
+          dataAlteracao: new Date().toISOString(),
+          usuarioId: vetId,
+          prontuarioId: recordId
+        });
+        localStorage.setItem(KEYS.STATUS_LOGS, JSON.stringify(logs));
+
+        const updateData: Partial<Animal> = {
+          id: animalId,
+          condicao: record.statusResultante
+        };
+        
+        if (record.statusResultante === AnimalCondicao.OBITO) {
+          updateData.dataObito = record.dataObito;
+          updateData.causaObito = record.causaObito;
+        } else if (record.statusResultante === AnimalCondicao.SOLTURA) {
+          updateData.dataSoltura = record.dataSoltura;
+          updateData.localSoltura = record.localSoltura;
+        }
+
+        db.saveAnimal(updateData, null, vetId);
       }
 
-      db.saveAnimal(updateData, null, vetId);
-    }
-
-    if (record.necessitaInternacao !== undefined) {
-      db.saveAnimal({
-        id: animalId,
-        necessitaInternacao: record.necessitaInternacao,
-        tipoAcomodacaoSugerida: record.recommendedKennelType,
-        justificativaInternacao: record.accommodationJustification,
-        dataInternacao: record.necessitaInternacao ? (new Date().toISOString()) : undefined
-      }, null, vetId);
-    }
-
-    if (record.microchipAplicado && record.numeroMicrochipAplicado) {
-      db.saveAnimal({
-        id: animalId,
-        microchipado: true,
-        numeroMicrochip: record.numeroMicrochipAplicado
-      }, null, vetId);
-    }
-
-    if (record.peso && String(record.peso).trim() !== '') {
-      const numPeso = parseFloat(String(record.peso).replace(',', '.'));
-      if (!isNaN(numPeso) && numPeso > 0) {
+      if (record.necessitaInternacao !== undefined) {
         db.saveAnimal({
           id: animalId,
-          peso: numPeso
+          necessitaInternacao: record.necessitaInternacao,
+          tipoAcomodacaoSugerida: record.recommendedKennelType,
+          justificativaInternacao: record.accommodationJustification,
+          dataInternacao: record.necessitaInternacao ? (new Date().toISOString()) : undefined
         }, null, vetId);
+      }
+
+      if (record.microchipAplicado && record.numeroMicrochipAplicado) {
+        db.saveAnimal({
+          id: animalId,
+          microchipado: true,
+          numeroMicrochip: record.numeroMicrochipAplicado
+        }, null, vetId);
+      }
+
+      if (record.peso && String(record.peso).trim() !== '') {
+        const numPeso = parseFloat(String(record.peso).replace(',', '.'));
+        if (!isNaN(numPeso) && numPeso > 0) {
+          db.saveAnimal({
+            id: animalId,
+            peso: numPeso
+          }, null, vetId);
+        }
       }
     }
 
@@ -2287,7 +2304,9 @@ export const db = {
     const idx = records.findIndex(r => r.id === newRecord.id);
     if (idx >= 0) records[idx] = newRecord; else records.push(newRecord);
     localStorage.setItem(KEYS.RECORDS, JSON.stringify(records));
-    syncRecordToSupabase(newRecord).catch(err => console.warn('Supabase syncRecord:', err));
+    if (!options?.skipRemoteSync) {
+      syncRecordToSupabase(newRecord).catch(err => console.warn('Supabase syncRecord:', err));
+    }
     return newRecord;
   },
 
@@ -2482,12 +2501,6 @@ export const db = {
 
 initSystem();
 
-// Dispara sincronização inicial em segundo plano após carregamento
-if (typeof window !== 'undefined') {
-  setTimeout(() => {
-    syncAllLocalDataToSupabase(db).catch(err => {
-      console.warn('Sincronização em segundo plano Supabase:', err);
-    });
-  }, 2000);
-}
+// Sincronização em massa automática no boot removida para impedir sobrescrita do Supabase por cache local obsoleto.
+
 

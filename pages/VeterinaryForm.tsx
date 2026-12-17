@@ -217,6 +217,7 @@ const VeterinaryForm: React.FC = () => {
         }
 
         let initialData: any = {
+          id: crypto.randomUUID(),
           peso: '', // REGRA OBRIGATÓRIA: o campo de peso deve iniciar VAZIO ('') para nova medição
           animalId: id,
           statusResultante: targetAnimal.temTutor ? AnimalCondicao.ATENDIDO : AnimalCondicao.EM_TRATAMENTO,
@@ -229,7 +230,7 @@ const VeterinaryForm: React.FC = () => {
           if (savedDraft) {
             const parsedDraft = JSON.parse(savedDraft);
             if (parsedDraft && typeof parsedDraft === 'object') {
-              initialData = { ...initialData, ...parsedDraft };
+              initialData = { ...initialData, ...parsedDraft, id: parsedDraft.id || initialData.id };
             }
           }
         } catch (_) {}
@@ -457,7 +458,13 @@ const VeterinaryForm: React.FC = () => {
       // Finalização Atômica e Idempotente no PostgreSQL (evita duplo clique e registros órfãos)
       const finishRes = await finishClinicalAttendance(finalRecord, record.receitas || [], user!.id);
       if (!finishRes.success) {
+        if (finishRes.recordId) {
+          setRecord(prev => ({ ...prev, id: finishRes.recordId }));
+        }
         throw new Error(finishRes.message || 'Erro ao finalizar atendimento.');
+      }
+      if (finishRes.warning) {
+        console.warn('[VeterinaryForm] Aviso de rastreabilidade pós-finalização:', finishRes.warning);
       }
       
       // OBSERVAÇÃO FASE 1: Preservada a acomodação atual até que a equipe realize a troca

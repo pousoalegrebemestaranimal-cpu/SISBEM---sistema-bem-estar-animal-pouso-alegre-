@@ -29,6 +29,7 @@ export interface GetDraftResult {
 export interface StartAttendanceResult {
   success: boolean;
   message?: string;
+  warning?: string;
   code?: string;
   vetId?: string;
   vetName?: string;
@@ -39,16 +40,55 @@ export interface StartAttendanceResult {
 export interface CancelAttendanceResult {
   success: boolean;
   message?: string;
+  warning?: string;
   code?: string;
+  statusRestaurado?: AnimalCondicao;
 }
 
 export interface FinishAttendanceResult {
   success: boolean;
   message?: string;
+  warning?: string;
   code?: string;
   recordId?: string;
   statusResultante?: AnimalCondicao;
   idempotent?: boolean;
+}
+
+async function recordStatusLogInSupabase(params: {
+  animalId: string;
+  statusAnterior: string | null | undefined;
+  statusNovo: string;
+  usuarioId: string;
+  prontuarioId?: string | null;
+  dataAlteracao?: string;
+}): Promise<{ success: boolean; error?: string }> {
+  try {
+    const { supabase } = await import('./supabase');
+    const logId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `log_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const { error } = await supabase.from('status_logs').insert({
+      id: logId,
+      animal_id: params.animalId,
+      status_anterior: params.statusAnterior ?? null,
+      status_novo: params.statusNovo,
+      data_alteracao: params.dataAlteracao || new Date().toISOString(),
+      usuario_id: params.usuarioId,
+      prontuario_id: params.prontuarioId || null,
+    });
+
+    if (error) {
+      console.error('[attendanceService] Falha ao registrar status_logs no Supabase:', error.message, error);
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    const msg = err?.message || 'Erro de rede ao gravar status_logs.';
+    console.error('[attendanceService] Exceção ao registrar status_logs no Supabase:', msg, err);
+    return { success: false, error: msg };
+  }
 }
 
 let lastAuthStatus: { code: string; message: string } | null = null;
@@ -189,6 +229,114 @@ export async function getAuthToken(): Promise<string | null> {
  * Inicia de forma atômica e transacional o atendimento clínico de um animal.
  * O banco de dados é a ÚNICA fonte da verdade. O localStorage NUNCA assume falso lock.
  */
+async function startAttendanceViaSupabaseFallback(
+  animalId: string,
+  vetId: string,
+  vetName?: string
+): Promise<{ ok: boolean; response?: any; warning?: string; result?: StartAttendanceResult }> {
+  try {
+    const { supabase } = await import('./supabase');
+    const { data: sbAnimal, error: fetchErr } = await supabase
+      .from('animals')
+      .select('id, condicao')
+      .eq('id', animalId)
+      .maybeSingle();
+
+    if (fetchErr) {
+      console.error('[startClinicalAttendance] Erro ao consultar animal no Supabase:', fetchErr.message);
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'SERVER_ERROR',
+          message: `Falha ao consultar condição atual do animal no Supabase: ${fetchErr.message}`,
+        },
+      };
+    }
+
+    if (!sbAnimal) {
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'ANIMAL_NOT_FOUND',
+          message: 'Animal não localizado no cadastro central.',
+        },
+      };
+    }
+
+    if (sbAnimal.condicao === AnimalCondicao.EM_ATENDIMENTO) {
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'ALREADY_IN_ATTENDANCE',
+          message: 'Este animal já está em atendimento por outro profissional.',
+        },
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const { data: updatedRows, error: updateErr } = await supabase
+      .from('animals')
+      .update({ condicao: AnimalCondicao.EM_ATENDIMENTO })
+      .eq('id', animalId)
+      .neq('condicao', AnimalCondicao.EM_ATENDIMENTO)
+      .select('id, condicao');
+
+    if (updateErr) {
+      console.error('[startClinicalAttendance] Erro ao atualizar condicao no Supabase:', updateErr.message);
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'SERVER_ERROR',
+          message: `Não foi possível iniciar o atendimento no Supabase: ${updateErr.message}`,
+        },
+      };
+    }
+
+    if (!updatedRows || updatedRows.length === 0) {
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'ALREADY_IN_ATTENDANCE',
+          message: 'Este animal acabou de entrar em atendimento por outro profissional.',
+        },
+      };
+    }
+
+    const logRes = await recordStatusLogInSupabase({
+      animalId,
+      statusAnterior: sbAnimal.condicao,
+      statusNovo: AnimalCondicao.EM_ATENDIMENTO,
+      usuarioId: vetId,
+      dataAlteracao: nowIso,
+    });
+
+    return {
+      ok: true,
+      warning: logRes.success ? undefined : `Atendimento iniciado, porém falhou o registro de rastreabilidade (status_logs): ${logRes.error}`,
+      response: {
+        success: true,
+        inicio: nowIso,
+        vet_id: vetId,
+        vet_nome: vetName,
+      },
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      result: {
+        success: false,
+        code: 'NETWORK_ERROR',
+        message: err?.message || 'Não foi possível confirmar o atendimento no servidor central. Verifique sua conexão.',
+      },
+    };
+  }
+}
+
 export async function startClinicalAttendance(
   animalId: string,
   vetId: string,
@@ -227,6 +375,7 @@ export async function startClinicalAttendance(
   }
 
   let serverResponse: any = null;
+  let traceabilityWarning: string | undefined;
 
   try {
     const res = await fetch('/api/attendance/start', {
@@ -240,29 +389,25 @@ export async function startClinicalAttendance(
 
     serverResponse = await res.json().catch(() => null);
 
-    // Se o backend retornou erro de animal não localizado ou falha interna, tenta reserva no Supabase
+    // Se o backend retornou erro de animal não localizado ou falha interna, executa reserva verificada no Supabase
     if (!res.ok || !serverResponse?.success) {
+      if (serverResponse?.code === 'ALREADY_IN_ATTENDANCE') {
+        return {
+          success: false,
+          code: 'ALREADY_IN_ATTENDANCE',
+          message: serverResponse.message || 'Este animal já está em atendimento por outro profissional.',
+          vetName: serverResponse.vetName || serverResponse.vet_nome,
+          vetId: serverResponse.vetId || serverResponse.vet_id,
+          inicio: serverResponse.inicio,
+        };
+      }
       if (serverResponse?.code === 'ANIMAL_NOT_FOUND' || !res.ok) {
-        try {
-          const { supabase } = await import('./supabase');
-          const { data: sbAnimal } = await supabase.from('animals').select('id, condicao').eq('id', animalId).maybeSingle();
-          if (sbAnimal?.condicao === 'Em Atendimento') {
-            return {
-              success: false,
-              code: 'ALREADY_IN_ATTENDANCE',
-              message: 'Este animal já está em atendimento por outro profissional.',
-            };
-          }
-          await supabase.from('animals').update({ condicao: 'Em Atendimento' }).eq('id', animalId);
-          serverResponse = {
-            success: true,
-            inicio: new Date().toISOString(),
-            vet_id: vetId,
-            vet_nome: vetName,
-          };
-        } catch {
-          // Mantém erro original se fallback falhar
+        const sbRes = await startAttendanceViaSupabaseFallback(animalId, vetId, vetName);
+        if (!sbRes.ok && sbRes.result) {
+          return sbRes.result;
         }
+        serverResponse = sbRes.response;
+        traceabilityWarning = sbRes.warning;
       }
     }
 
@@ -279,42 +424,23 @@ export async function startClinicalAttendance(
     }
   } catch (err: any) {
     console.error('Erro ao conectar ao servidor para início de atendimento:', err);
-    // Fallback de contingência no Supabase em caso de erro de rede
-    try {
-      const { supabase } = await import('./supabase');
-      const { data: sbAnimal } = await supabase.from('animals').select('id, condicao').eq('id', animalId).maybeSingle();
-      if (sbAnimal?.condicao === 'Em Atendimento') {
-        return {
-          success: false,
-          code: 'ALREADY_IN_ATTENDANCE',
-          message: 'Este animal já está em atendimento por outro profissional.',
-        };
-      }
-      await supabase.from('animals').update({ condicao: 'Em Atendimento' }).eq('id', animalId);
-      serverResponse = {
-        success: true,
-        inicio: new Date().toISOString(),
-        vet_id: vetId,
-        vet_nome: vetName,
-      };
-    } catch {
-      return {
-        success: false,
-        code: 'NETWORK_ERROR',
-        message: 'Não foi possível confirmar o atendimento no servidor central. Verifique sua conexão.',
-      };
+    const sbRes = await startAttendanceViaSupabaseFallback(animalId, vetId, vetName);
+    if (!sbRes.ok && sbRes.result) {
+      return sbRes.result;
     }
+    serverResponse = sbRes.response;
+    traceabilityWarning = sbRes.warning;
   }
 
   // SOMENTE atualiza o cache local APÓS confirmação expressa do servidor (Servidor = Fonte da Verdade)
   try {
-    const localAnimals = db.getAnimals();
-    const idx = localAnimals.findIndex(a => a.id === animalId);
+    const updatedLocalAnimals = db.getAnimals();
+    const idx = updatedLocalAnimals.findIndex(a => a.id === animalId);
     if (idx !== -1) {
-      localAnimals[idx].condicao = AnimalCondicao.EM_ATENDIMENTO;
-      localAnimals[idx].emAtendimentoVetId = serverResponse.vet_id || vetId;
-      localAnimals[idx].emAtendimentoInicio = serverResponse.inicio || new Date().toISOString();
-      safeSetLocalAnimals(localAnimals);
+      updatedLocalAnimals[idx].condicao = AnimalCondicao.EM_ATENDIMENTO;
+      updatedLocalAnimals[idx].emAtendimentoVetId = serverResponse.vet_id || vetId;
+      updatedLocalAnimals[idx].emAtendimentoInicio = serverResponse.inicio || new Date().toISOString();
+      safeSetLocalAnimals(updatedLocalAnimals);
 
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
@@ -334,7 +460,95 @@ export async function startClinicalAttendance(
     inicio: serverResponse.inicio,
     vetId: serverResponse.vet_id || vetId,
     vetName: serverResponse.vet_nome || vetName,
+    warning: traceabilityWarning,
   };
+}
+
+async function cancelAttendanceViaSupabaseFallback(
+  animalId: string,
+  vetId: string
+): Promise<{ ok: boolean; response?: any; warning?: string; result?: CancelAttendanceResult }> {
+  try {
+    const { supabase } = await import('./supabase');
+    const { data: sbAnimal, error: fetchErr } = await supabase
+      .from('animals')
+      .select('id, condicao, tem_tutor')
+      .eq('id', animalId)
+      .maybeSingle();
+
+    if (fetchErr) {
+      console.error('[cancelClinicalAttendance] Erro ao consultar animal no Supabase:', fetchErr.message);
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'SERVER_ERROR',
+          message: `Erro ao consultar condição atual do animal no Supabase: ${fetchErr.message}`,
+        },
+      };
+    }
+
+    if (!sbAnimal) {
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'ANIMAL_NOT_FOUND',
+          message: 'Animal não localizado no cadastro central.',
+        },
+      };
+    }
+
+    // Regra oficial: animal com tutor retorna para 'Aguardando Atendimento'; sem tutor retorna para 'Acolhido'.
+    const restoredCondicao = sbAnimal.tem_tutor
+      ? AnimalCondicao.AGUARDANDO_ATENDIMENTO
+      : AnimalCondicao.ACOLHIDO;
+
+    const { data: updatedRows, error: updateErr } = await supabase
+      .from('animals')
+      .update({ condicao: restoredCondicao })
+      .eq('id', animalId)
+      .select('id, condicao');
+
+    if (updateErr || !updatedRows || updatedRows.length === 0) {
+      const msg = updateErr?.message || 'Nenhum registro atualizado no Supabase.';
+      console.error('[cancelClinicalAttendance] Erro ao restaurar condicao no Supabase:', msg);
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'SERVER_ERROR',
+          message: `Falha ao devolver o animal para a fila no banco oficial: ${msg}`,
+        },
+      };
+    }
+
+    const logRes = await recordStatusLogInSupabase({
+      animalId,
+      statusAnterior: sbAnimal.condicao || AnimalCondicao.EM_ATENDIMENTO,
+      statusNovo: restoredCondicao,
+      usuarioId: vetId,
+      dataAlteracao: new Date().toISOString(),
+    });
+
+    return {
+      ok: true,
+      warning: logRes.success ? undefined : `Atendimento cancelado, porém falhou o registro de rastreabilidade (status_logs): ${logRes.error}`,
+      response: {
+        success: true,
+        status_restaurado: restoredCondicao,
+      },
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      result: {
+        success: false,
+        code: 'NETWORK_ERROR',
+        message: err?.message || 'Falha de comunicação ao tentar cancelar atendimento.',
+      },
+    };
+  }
 }
 
 /**
@@ -360,6 +574,7 @@ export async function cancelClinicalAttendance(
   }
 
   let serverResponse: any = null;
+  let traceabilityWarning: string | undefined;
 
   try {
     const res = await fetch('/api/attendance/cancel', {
@@ -374,39 +589,25 @@ export async function cancelClinicalAttendance(
     serverResponse = await res.json().catch(() => null);
 
     if (!res.ok || !serverResponse || !serverResponse.success) {
-      try {
-        const { supabase } = await import('./supabase');
-        await supabase.from('animals').update({
-          condicao: 'Acolhido',
-        }).eq('id', animalId);
-        serverResponse = { success: true };
-      } catch (sbErr) {
-        const code = serverResponse?.code || (res.status === 403 ? 'FORBIDDEN' : 'SERVER_ERROR');
-        return {
-          success: false,
-          code,
-          message: serverResponse?.message || formatAttendanceErrorMessage(code, 'Falha ao cancelar atendimento no servidor.'),
-        };
+      const sbRes = await cancelAttendanceViaSupabaseFallback(animalId, vetId);
+      if (!sbRes.ok && sbRes.result) {
+        return sbRes.result;
       }
+      serverResponse = sbRes.response;
+      traceabilityWarning = sbRes.warning;
     }
   } catch (err: any) {
     console.error('Erro de conexão ao cancelar atendimento:', err);
-    try {
-      const { supabase } = await import('./supabase');
-      await supabase.from('animals').update({
-        condicao: 'Acolhido',
-      }).eq('id', animalId);
-      serverResponse = { success: true };
-    } catch {
-      return {
-        success: false,
-        code: 'NETWORK_ERROR',
-        message: 'Falha de comunicação ao tentar cancelar atendimento.',
-      };
+    const sbRes = await cancelAttendanceViaSupabaseFallback(animalId, vetId);
+    if (!sbRes.ok && sbRes.result) {
+      return sbRes.result;
     }
+    serverResponse = sbRes.response;
+    traceabilityWarning = sbRes.warning;
   }
 
   // Atualiza cache local apenas após confirmação do servidor
+  let restoredStatus: AnimalCondicao | undefined = serverResponse?.status_restaurado;
   try {
     const localAnimals = db.getAnimals();
     const idx = localAnimals.findIndex(a => a.id === animalId);
@@ -414,6 +615,7 @@ export async function cancelClinicalAttendance(
       const targetCondicao = serverResponse.status_restaurado || (localAnimals[idx].temTutor 
         ? AnimalCondicao.AGUARDANDO_ATENDIMENTO 
         : AnimalCondicao.ACOLHIDO);
+      restoredStatus = targetCondicao;
 
       localAnimals[idx].condicao = targetCondicao;
       localAnimals[idx].emAtendimentoVetId = undefined;
@@ -432,7 +634,149 @@ export async function cancelClinicalAttendance(
     console.warn('Erro ao atualizar cache local após cancelamento:', e);
   }
 
-  return { success: true };
+  return {
+    success: true,
+    statusRestaurado: restoredStatus,
+    warning: traceabilityWarning,
+  };
+}
+
+async function finishAttendanceViaSupabaseFallback(
+  fullRecord: ClinicalRecord,
+  vetId: string
+): Promise<{ ok: boolean; response?: any; warning?: string; result?: FinishAttendanceResult }> {
+  try {
+    const { supabase } = await import('./supabase');
+    const { syncRecordToSupabaseDetailed } = await import('./supabaseSync');
+
+    // 1. Consulta estado atual oficial no Supabase antes da transição
+    const { data: sbAnimal, error: fetchErr } = await supabase
+      .from('animals')
+      .select('id, condicao')
+      .eq('id', fullRecord.animalId)
+      .maybeSingle();
+
+    if (fetchErr) {
+      console.error('[finishClinicalAttendance] Erro ao consultar animal no Supabase:', fetchErr.message);
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'SERVER_ERROR',
+          recordId: fullRecord.id,
+          message: `Erro ao consultar cadastro do animal no banco oficial: ${fetchErr.message}`,
+        },
+      };
+    }
+
+    if (!sbAnimal) {
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'ANIMAL_NOT_FOUND',
+          recordId: fullRecord.id,
+          message: 'Animal não localizado no cadastro central.',
+        },
+      };
+    }
+
+    // 2. Grava o prontuário clínico em public.clinical_records (com verificação estrita de erro)
+    const recSync = await syncRecordToSupabaseDetailed(fullRecord);
+    if (!recSync.success) {
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'SERVER_ERROR',
+          recordId: fullRecord.id,
+          message: `Falha ao gravar o prontuário clínico no Supabase: ${recSync.error || 'erro desconhecido'}.`,
+        },
+      };
+    }
+
+    // 3. Atualiza public.animals respeitando exatamente o status resultante escolhido pelo veterinário
+    const resStatus = fullRecord.statusResultante || AnimalCondicao.EM_TRATAMENTO;
+    const animalUpdatePayload: any = {
+      condicao: resStatus,
+      necessita_internacao: fullRecord.necessitaInternacao ?? false,
+      tipo_acomodacao_sugerida: fullRecord.recommendedKennelType || null,
+      justificativa_internacao: fullRecord.accommodationJustification || null,
+    };
+
+    if (fullRecord.necessitaInternacao) {
+      animalUpdatePayload.data_internacao = fullRecord.dataAtendimento || new Date().toISOString();
+    }
+    if (resStatus === AnimalCondicao.OBITO) {
+      if (fullRecord.dataObito) animalUpdatePayload.data_obito = fullRecord.dataObito;
+      if (fullRecord.causaObito) animalUpdatePayload.causa_obito = fullRecord.causaObito;
+    } else if (resStatus === AnimalCondicao.SOLTURA) {
+      if (fullRecord.dataSoltura) animalUpdatePayload.data_soltura = fullRecord.dataSoltura;
+      if (fullRecord.localSoltura) animalUpdatePayload.local_soltura = fullRecord.localSoltura;
+    }
+    if (fullRecord.microchipAplicado && fullRecord.numeroMicrochipAplicado) {
+      animalUpdatePayload.microchipado = true;
+      animalUpdatePayload.numero_microchip = fullRecord.numeroMicrochipAplicado;
+    }
+    if (fullRecord.peso && String(fullRecord.peso).trim() !== '') {
+      const numP = parseFloat(String(fullRecord.peso).replace(',', '.'));
+      if (!isNaN(numP) && numP > 0) {
+        animalUpdatePayload.peso = numP;
+      }
+    }
+
+    const { data: updatedRows, error: updateAnimalErr } = await supabase
+      .from('animals')
+      .update(animalUpdatePayload)
+      .eq('id', fullRecord.animalId)
+      .select('id, condicao');
+
+    if (updateAnimalErr || !updatedRows || updatedRows.length === 0) {
+      const errMsg = updateAnimalErr?.message || 'Nenhum registro atualizado no banco oficial.';
+      console.error('[finishClinicalAttendance] Falha crítica ao atualizar animals.condicao:', errMsg);
+      return {
+        ok: false,
+        result: {
+          success: false,
+          code: 'SERVER_ERROR',
+          recordId: fullRecord.id,
+          message: `O prontuário foi preservado, mas não foi possível atualizar a condição do animal no banco oficial (${errMsg}). Tente concluir novamente para finalizar a saída da fila sem duplicar o prontuário.`,
+        },
+      };
+    }
+
+    // 4. Registra transição em public.status_logs sem ocultar falhas de rastreabilidade
+    const logRes = await recordStatusLogInSupabase({
+      animalId: fullRecord.animalId,
+      statusAnterior: sbAnimal.condicao || AnimalCondicao.EM_ATENDIMENTO,
+      statusNovo: resStatus,
+      usuarioId: vetId,
+      prontuarioId: fullRecord.id,
+      dataAlteracao: fullRecord.dataAtendimento || new Date().toISOString(),
+    });
+
+    return {
+      ok: true,
+      warning: logRes.success
+        ? undefined
+        : `Atendimento salvo e condição atualizada, porém falhou o registro de rastreabilidade em status_logs: ${logRes.error}`,
+      response: {
+        success: true,
+        status_resultante: resStatus,
+        idempotent: false,
+      },
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      result: {
+        success: false,
+        code: 'NETWORK_ERROR',
+        recordId: fullRecord.id,
+        message: err?.message || 'Não foi possível salvar o prontuário no servidor. Verifique sua conexão e tente novamente.',
+      },
+    };
+  }
 }
 
 /**
@@ -477,6 +821,7 @@ export async function finishClinicalAttendance(
   };
 
   let serverResponse: any = null;
+  let traceabilityWarning: string | undefined;
 
   try {
     const res = await fetch('/api/attendance/finish', {
@@ -491,77 +836,27 @@ export async function finishClinicalAttendance(
     serverResponse = await res.json().catch(() => null);
 
     if (!res.ok || !serverResponse || !serverResponse.success) {
-      // Fallback para Supabase se o endpoint Express não estiver ativo (ex: Vercel)
-      try {
-        const { supabase } = await import('./supabase');
-        const { syncRecordToSupabase } = await import('./supabaseSync');
-        const resStatus = fullRecord.statusResultante || AnimalCondicao.EM_TRATAMENTO;
-        await syncRecordToSupabase(fullRecord as ClinicalRecord);
-        const animalUpdatePayload: any = {
-          condicao: resStatus,
-          necessita_internacao: fullRecord.necessitaInternacao ?? false,
-          tipo_acomodacao_sugerida: fullRecord.recommendedKennelType || null,
-          justificativa_internacao: fullRecord.accommodationJustification || null,
-        };
-        if (fullRecord.peso && String(fullRecord.peso).trim() !== '') {
-          const numP = parseFloat(String(fullRecord.peso).replace(',', '.'));
-          if (!isNaN(numP) && numP > 0) {
-            animalUpdatePayload.peso = numP;
-          }
-        }
-        await supabase.from('animals').update(animalUpdatePayload).eq('id', record.animalId);
-        serverResponse = {
-          success: true,
-          status_resultante: resStatus,
-          idempotent: false,
-        };
-      } catch (sbErr) {
-        const code = serverResponse?.code || (res.status === 403 ? 'FORBIDDEN' : 'SERVER_ERROR');
-        return {
-          success: false,
-          code,
-          message: serverResponse?.message || formatAttendanceErrorMessage(code, 'Falha ao finalizar atendimento no servidor central.'),
-        };
+      const sbRes = await finishAttendanceViaSupabaseFallback(fullRecord, vetId);
+      if (!sbRes.ok && sbRes.result) {
+        return sbRes.result;
       }
+      serverResponse = sbRes.response;
+      traceabilityWarning = sbRes.warning;
     }
   } catch (err: any) {
     console.error('Erro de conexão ao finalizar atendimento:', err);
-    // Fallback para Supabase em caso de erro de rede ou rota inexistente
-    try {
-      const { supabase } = await import('./supabase');
-      const { syncRecordToSupabase } = await import('./supabaseSync');
-      const resStatus = fullRecord.statusResultante || AnimalCondicao.EM_TRATAMENTO;
-      await syncRecordToSupabase(fullRecord as ClinicalRecord);
-      const animalUpdatePayload: any = {
-        condicao: resStatus,
-        necessita_internacao: fullRecord.necessitaInternacao ?? false,
-        tipo_acomodacao_sugerida: fullRecord.recommendedKennelType || null,
-        justificativa_internacao: fullRecord.accommodationJustification || null,
-      };
-      if (fullRecord.peso && String(fullRecord.peso).trim() !== '') {
-        const numP = parseFloat(String(fullRecord.peso).replace(',', '.'));
-        if (!isNaN(numP) && numP > 0) {
-          animalUpdatePayload.peso = numP;
-        }
-      }
-      await supabase.from('animals').update(animalUpdatePayload).eq('id', record.animalId);
-      serverResponse = {
-        success: true,
-        status_resultante: resStatus,
-        idempotent: false,
-      };
-    } catch {
-      return {
-        success: false,
-        code: 'NETWORK_ERROR',
-        message: 'Não foi possível salvar o prontuário no servidor. Verifique sua conexão e tente novamente.',
-      };
+    const sbRes = await finishAttendanceViaSupabaseFallback(fullRecord, vetId);
+    if (!sbRes.ok && sbRes.result) {
+      return sbRes.result;
     }
+    serverResponse = sbRes.response;
+    traceabilityWarning = sbRes.warning;
   }
 
-  // Atualiza cache local apenas após confirmação transacional do servidor
+  // Atualiza cache local apenas após confirmação oficial no servidor, sem chamadas paralelas redundantes
+  // e sem falhar caso o animal não esteja no cache local (ex.: fora dos 50 mais recentes).
   try {
-    db.saveRecord(fullRecord as ClinicalRecord, vetId);
+    db.saveRecord(fullRecord as ClinicalRecord, vetId, { skipRemoteSync: true });
 
     const localAnimals = db.getAnimals();
     const aIdx = localAnimals.findIndex(a => a.id === record.animalId);
@@ -569,6 +864,11 @@ export async function finishClinicalAttendance(
       localAnimals[aIdx].condicao = serverResponse.status_resultante || fullRecord.statusResultante || AnimalCondicao.EM_TRATAMENTO;
       localAnimals[aIdx].emAtendimentoVetId = undefined;
       localAnimals[aIdx].emAtendimentoInicio = undefined;
+      if (fullRecord.necessitaInternacao !== undefined) {
+        localAnimals[aIdx].necessitaInternacao = fullRecord.necessitaInternacao;
+        localAnimals[aIdx].tipoAcomodacaoSugerida = fullRecord.recommendedKennelType;
+        localAnimals[aIdx].justificativaInternacao = fullRecord.accommodationJustification;
+      }
       if (fullRecord.peso && String(fullRecord.peso).trim() !== '') {
         const numP = parseFloat(String(fullRecord.peso).replace(',', '.'));
         if (!isNaN(numP) && numP > 0) {
@@ -583,7 +883,7 @@ export async function finishClinicalAttendance(
       window.dispatchEvent(new CustomEvent('sisbem-records-changed'));
     }
   } catch (e) {
-    console.warn('Erro ao atualizar cache local pós-finalização:', e);
+    console.warn('Erro secundário ao atualizar cache local pós-finalização:', e);
   }
 
   return {
@@ -591,6 +891,7 @@ export async function finishClinicalAttendance(
     recordId,
     statusResultante: serverResponse.status_resultante || fullRecord.statusResultante,
     idempotent: serverResponse.idempotent,
+    warning: traceabilityWarning,
   };
 }
 
@@ -601,7 +902,7 @@ export async function finishClinicalAttendance(
  */
 export async function sendAnimalToVetWaitlist(
   animalId: string
-): Promise<{ success: boolean; message?: string }> {
+): Promise<{ success: boolean; message?: string; warning?: string }> {
   if (!animalId) {
     return { success: false, message: 'Identificador do animal é obrigatório.' };
   }
@@ -612,6 +913,8 @@ export async function sendAnimalToVetWaitlist(
   }
 
   const queueEntryTime = new Date().toISOString();
+  let previousCondicao: string = 'Atendido';
+  let traceabilityWarning: string | undefined;
 
   // 1. Verificação de concorrência e atualização oficial no Supabase (Fonte da verdade para Realtime e fila compartilhada)
   try {
@@ -624,7 +927,17 @@ export async function sendAnimalToVetWaitlist(
       .eq('id', animalId)
       .maybeSingle();
 
-    if (!queryErr && currentAnimal?.condicao === AnimalCondicao.EM_ATENDIMENTO) {
+    if (queryErr) {
+      return { success: false, message: `Erro ao consultar condição do animal: ${queryErr.message}` };
+    }
+
+    if (!currentAnimal) {
+      return { success: false, message: 'Animal não localizado no cadastro central.' };
+    }
+
+    previousCondicao = currentAnimal.condicao || 'Atendido';
+
+    if (currentAnimal.condicao === AnimalCondicao.EM_ATENDIMENTO) {
       return {
         success: false,
         message: 'Este animal está em atendimento clínico no momento e não pode ser reenviado para a fila sem finalização ou cancelamento formal.',
@@ -632,37 +945,36 @@ export async function sendAnimalToVetWaitlist(
     }
 
     // Se já estiver aguardando atendimento, retorna sucesso imediatamente de forma idempotente
-    if (!queryErr && currentAnimal?.condicao === AnimalCondicao.AGUARDANDO_ATENDIMENTO) {
+    if (currentAnimal.condicao === AnimalCondicao.AGUARDANDO_ATENDIMENTO) {
       return {
         success: true,
         message: 'O animal já está na fila de atendimento veterinário.',
       };
     }
 
-    const { error } = await supabase
+    const { data: updatedRows, error } = await supabase
       .from('animals')
       .update({
         condicao: AnimalCondicao.AGUARDANDO_ATENDIMENTO,
       })
-      .eq('id', animalId);
+      .eq('id', animalId)
+      .select('id, condicao');
 
-    if (error) {
+    if (error || !updatedRows || updatedRows.length === 0) {
       console.error('[sendAnimalToVetWaitlist] Erro no Supabase:', error);
-      return { success: false, message: error.message || 'Erro ao atualizar condição no Supabase.' };
+      return { success: false, message: error?.message || 'Erro ao atualizar condição no Supabase.' };
     }
 
     // Registra a entrada na fila no log oficial com o novo horário deste ciclo
-    try {
-      await supabase.from('status_logs').insert({
-        id: crypto.randomUUID(),
-        animal_id: animalId,
-        status_anterior: currentAnimal?.condicao || 'Atendido',
-        status_novo: AnimalCondicao.AGUARDANDO_ATENDIMENTO,
-        data_alteracao: queueEntryTime,
-        usuario_id: currentUser.id || '1',
-      });
-    } catch (logErr) {
-      console.warn('[sendAnimalToVetWaitlist] Aviso ao registrar status_log no Supabase:', logErr);
+    const logRes = await recordStatusLogInSupabase({
+      animalId,
+      statusAnterior: previousCondicao,
+      statusNovo: AnimalCondicao.AGUARDANDO_ATENDIMENTO,
+      usuarioId: currentUser.id,
+      dataAlteracao: queueEntryTime,
+    });
+    if (!logRes.success) {
+      traceabilityWarning = `Animal enviado para a fila, porém falhou o registro de rastreabilidade (status_logs): ${logRes.error}`;
     }
   } catch (err: any) {
     console.error('[sendAnimalToVetWaitlist] Falha de comunicação com Supabase:', err);
@@ -705,13 +1017,13 @@ export async function sendAnimalToVetWaitlist(
       safeSetLocalAnimals(localAnimals);
     }
 
-    // Também registra no status_logs local
+    // Também registra no status_logs local preservando o status anterior real
     try {
       const logs = db.getStatusLogs();
       logs.push({
         id: crypto.randomUUID(),
         animalId,
-        statusAnterior: (localAnimals[idx]?.condicao as any) || 'Atendido',
+        statusAnterior: previousCondicao as any,
         statusNovo: AnimalCondicao.AGUARDANDO_ATENDIMENTO,
         dataAlteracao: queueEntryTime,
         usuarioId: currentUser.id
@@ -730,7 +1042,7 @@ export async function sendAnimalToVetWaitlist(
     console.warn('[sendAnimalToVetWaitlist] Aviso ao atualizar cache local:', e);
   }
 
-  return { success: true };
+  return { success: true, warning: traceabilityWarning };
 }
 
 /**

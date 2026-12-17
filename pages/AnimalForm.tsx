@@ -88,6 +88,8 @@ const AnimalForm: React.FC = () => {
   const [loadingInitial, setLoadingInitial] = useState(false);
   const loadedTutorCpfRef = useRef<string>('');
   const loadedSolCpfRef = useRef<string>('');
+  const condicaoExplicitlyChangedRef = useRef<boolean>(false);
+  const initialRemoteCondicaoRef = useRef<AnimalCondicao | null>(null);
 
   useEffect(() => {
     setOngs(db.getOngs());
@@ -178,6 +180,9 @@ const AnimalForm: React.FC = () => {
 
   useEffect(() => {
     if (id) {
+      condicaoExplicitlyChangedRef.current = false;
+      initialRemoteCondicaoRef.current = null;
+
       // 1. Carrega imediatamente do cache local se disponível (render instantâneo)
       const local = db.getAnimalsJoined().find(a => a.id === id);
       if (local) {
@@ -190,6 +195,7 @@ const AnimalForm: React.FC = () => {
       fetchAnimalById(id)
         .then(remoteAnimal => {
           if (remoteAnimal) {
+            initialRemoteCondicaoRef.current = remoteAnimal.condicao;
             applyAnimalData(remoteAnimal);
           } else if (!local) {
             setMessage({ type: 'error', text: 'Registro do animal não foi localizado no banco de dados Supabase.' });
@@ -426,7 +432,9 @@ const AnimalForm: React.FC = () => {
     setAnimal({ 
       ...animal, 
       temTutor: mode === 'EXTERNO',
-      condicao: mode === 'EXTERNO' ? AnimalCondicao.AGUARDANDO_ATENDIMENTO : AnimalCondicao.ACOLHIDO
+      condicao: id
+        ? animal.condicao
+        : (mode === 'EXTERNO' ? AnimalCondicao.AGUARDANDO_ATENDIMENTO : AnimalCondicao.ACOLHIDO)
     });
   };
 
@@ -675,7 +683,48 @@ const AnimalForm: React.FC = () => {
       };
 
       // 4. Salva no Supabase (Fonte Oficial dos Dados)
-      const supabaseSuccess = await syncAnimalToSupabase(animalToSave);
+      // Em edição cadastral sem alteração explícita de condição, preserva integralmente a condição oficial do Supabase.
+      const isEditingExisting = Boolean(id);
+      const preserveRemoteCondicao = isEditingExisting && !condicaoExplicitlyChangedRef.current;
+
+      let previousRemoteCondicao: string | null = null;
+      if (isEditingExisting) {
+        try {
+          const { data: latestRow } = await supabase
+            .from('animals')
+            .select('condicao')
+            .eq('id', targetAnimalId)
+            .maybeSingle();
+          if (latestRow?.condicao) {
+            previousRemoteCondicao = latestRow.condicao;
+            if (preserveRemoteCondicao) {
+              animalToSave.condicao = latestRow.condicao as AnimalCondicao;
+            }
+          }
+        } catch (checkErr) {
+          console.warn('Aviso ao verificar condição atual no Supabase antes da edição:', checkErr);
+        }
+      }
+
+      const supabaseSuccess = await syncAnimalToSupabase(animalToSave, {
+        preserveRemoteCondicao,
+      });
+
+      if (supabaseSuccess && !preserveRemoteCondicao && isEditingExisting && previousRemoteCondicao && previousRemoteCondicao !== animalToSave.condicao) {
+        try {
+          const { error: logErr } = await supabase.from('status_logs').insert({
+            id: crypto.randomUUID(),
+            animal_id: targetAnimalId,
+            status_anterior: previousRemoteCondicao,
+            status_novo: animalToSave.condicao,
+            data_alteracao: new Date().toISOString(),
+            usuario_id: user!.id,
+          });
+          if (logErr) {
+            console.warn('Aviso ao registrar status_log na edição de condição:', logErr.message);
+          }
+        } catch (_) {}
+      }
 
       // 4.1. Persistência da Ficha de Clínica Conveniada (Estrutura Dedicada e Desacoplada)
       if (isClinicaConveniada && originDoc) {
@@ -696,13 +745,13 @@ const AnimalForm: React.FC = () => {
         } catch (_) {}
       }
 
-      // 5. Atualiza cache local de forma consistente com os mesmos IDs
+      // 5. Atualiza cache local de forma consistente com os mesmos IDs (sem disparo paralelo redundante)
       const personaData = isExterno 
         ? { ...tutor, id: finalTutorId } 
         : { ...solicitante, id: finalSolId };
 
       try {
-        db.saveAnimal(animalToSave, personaData, user!.id);
+        db.saveAnimal(animalToSave, personaData, user!.id, { skipRemoteSync: true });
       } catch (cacheErr) {
         console.warn('Falha ao atualizar cache secundário (ignorado com segurança):', cacheErr);
       }
@@ -801,7 +850,10 @@ const AnimalForm: React.FC = () => {
                   <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">Condição Atual</label>
                   <select 
                     value={animal.condicao} 
-                    onChange={e => setAnimal({...animal, condicao: e.target.value as AnimalCondicao})} 
+                    onChange={e => {
+                      condicaoExplicitlyChangedRef.current = true;
+                      setAnimal({...animal, condicao: e.target.value as AnimalCondicao});
+                    }} 
                     className="px-3 py-1.5 rounded-lg text-[10px] font-black border-none outline-none focus:ring-0 bg-white shadow-sm"
                   >
                     {Object.values(AnimalCondicao).map(c => <option key={c} value={c}>{c}</option>)}
